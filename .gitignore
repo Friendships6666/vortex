@@ -1,0 +1,27 @@
+# Build directories & artifacts
+/build*/
+/output/
+*.optixir
+*.o
+*.a
+*.so
+*.exe
+
+# Local architecture / analysis docs (never commit)
+/*.json
+/*.md
+!/README.md
+
+# NVIDIA private SDKs (never redistribute)
+/third_party/optix-dev/
+/third_party/optix-sdk/
+/third_party/optix-apps/
+/third_party/*dlss*
+/third_party/*ngx*
+
+# IDE / OS / Python
+.vscode/
+.idea/
+.DS_Store
+__pycache__/
+*.pyc
