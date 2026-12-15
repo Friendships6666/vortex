@@ -69,6 +69,14 @@ target_include_directories(vortex_core PRIVATE
 target_compile_features(vortex_core PUBLIC cxx_std_23)
 target_compile_options(vortex_core PRIVATE -Wall -Wextra -Wpedantic -O3)
 
+find_path(VORTEX_WEBP_INCLUDE_DIR webp/decode.h)
+find_library(VORTEX_WEBP_LIBRARY webp)
+if (VORTEX_WEBP_INCLUDE_DIR AND VORTEX_WEBP_LIBRARY)
+    target_include_directories(vortex_core PRIVATE ${VORTEX_WEBP_INCLUDE_DIR})
+    target_compile_definitions(vortex_core PRIVATE VORTEX_HAS_WEBP=1)
+    target_link_libraries(vortex_core PRIVATE ${VORTEX_WEBP_LIBRARY})
+endif()
+
 add_library(vortex::core ALIAS vortex_core)
 
 add_library(vortex_optix STATIC

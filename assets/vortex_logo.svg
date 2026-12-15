@@ -1,101 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 200" width="640" height="200" role="img" aria-label="Vortex Logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 110" width="460" height="110" role="img" aria-label="Vortex Logo">
   <defs>
-    <!-- Deep Blue-Black Background -->
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#040711"/>
-      <stop offset="55%" stop-color="#081124"/>
-      <stop offset="100%" stop-color="#0B1B3A"/>
+    <!-- Black & Deep-Blue Mixed Typography Gradient (More Black, Restrained Blue) -->
+    <linearGradient id="blackBlueText" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#030712"/>
+      <stop offset="55%" stop-color="#0B132B"/>
+      <stop offset="85%" stop-color="#172554"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
     </linearGradient>
-
-    <!-- Core Ambient Glow -->
-    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.95"/>
-      <stop offset="28%" stop-color="#2563EB" stop-opacity="0.55"/>
-      <stop offset="65%" stop-color="#0F172A" stop-opacity="0.15"/>
-      <stop offset="100%" stop-color="#040711" stop-opacity="0"/>
-    </radialGradient>
-
-    <!-- Swirl Arm Gradients -->
-    <linearGradient id="armPrimary" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="45%" stop-color="#2563EB"/>
-      <stop offset="100%" stop-color="#0B1938" stop-opacity="0.25"/>
+    <!-- Right-to-Left Blue Light Beam Gradients (Strongest on Right, Fading Left) -->
+    <linearGradient id="beamOuter" x1="100%" y1="50%" x2="0%" y2="50%">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.72"/>
+      <stop offset="30%" stop-color="#1D4ED8" stop-opacity="0.38"/>
+      <stop offset="68%" stop-color="#1E40AF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0"/>
     </linearGradient>
-
-    <linearGradient id="armSecondary" x1="100%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="50%" stop-color="#1D4ED8"/>
-      <stop offset="100%" stop-color="#091229" stop-opacity="0.2"/>
+    <linearGradient id="beamMid" x1="100%" y1="50%" x2="0%" y2="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.92"/>
+      <stop offset="32%" stop-color="#2563EB" stop-opacity="0.48"/>
+      <stop offset="72%" stop-color="#1D4ED8" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0"/>
     </linearGradient>
-
-    <linearGradient id="armHighlight" x1="0%" y1="100%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0EA5E9" stop-opacity="0.1"/>
-      <stop offset="60%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#E0F2FE"/>
+    <linearGradient id="beamCore" x1="100%" y1="50%" x2="0%" y2="50%">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="1"/>
+      <stop offset="22%" stop-color="#7DD3FC" stop-opacity="0.82"/>
+      <stop offset="58%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
     </linearGradient>
-
-    <!-- Wordmark Gradient -->
-    <linearGradient id="textGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#F8FAFC"/>
-      <stop offset="55%" stop-color="#BAE6FD"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
-    </linearGradient>
-
-    <!-- Soft Glow Filter -->
-    <filter id="neonGlow" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="3.5" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
+    <filter id="beamBlur" x="-15%" y="-60%" width="130%" height="220%">
+      <feGaussianBlur stdDeviation="4.5"/>
+    </filter>
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.4" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
   </defs>
-
-  <!-- Card Frame -->
-  <rect x="2" y="2" width="636" height="196" rx="22" fill="url(#bgGrad)" stroke="#1E3A8A" stroke-opacity="0.45" stroke-width="1.5"/>
-
-  <!-- Subtle Tech Accent Lines -->
-  <path d="M 24 28 H 190 M 470 172 H 616" stroke="#1D4ED8" stroke-opacity="0.25" stroke-width="1"/>
-  <circle cx="110" cy="100" r="82" fill="url(#coreGlow)"/>
-  <circle cx="110" cy="100" r="72" fill="none" stroke="#1E40AF" stroke-opacity="0.3" stroke-width="1" stroke-dasharray="4 6"/>
-
-  <!-- Vortex Swirl Emblem -->
-  <g transform="translate(110, 100)">
-    <!-- Outer Swirl Arms (3-fold Rotational Symmetry) -->
-    <g transform="rotate(0)">
-      <path d="M 0 -64 C 42 -64, 66 -28, 56 12 C 48 42, 18 52, -4 42 C -24 33, -28 12, -14 2 C -4 -5, 10 -2, 12 6 C 4 10, -4 6, -2 -2 C -12 4, -12 22, 4 28 C 22 35, 42 22, 44 -4 C 46 -32, 22 -52, -10 -50 Z"
-            fill="url(#armPrimary)" opacity="0.92"/>
-      <path d="M 8 -58 C 44 -52, 60 -18, 48 16" fill="none" stroke="url(#armHighlight)" stroke-width="2.2" stroke-linecap="round" filter="url(#neonGlow)"/>
-    </g>
-
-    <g transform="rotate(120)">
-      <path d="M 0 -64 C 42 -64, 66 -28, 56 12 C 48 42, 18 52, -4 42 C -24 33, -28 12, -14 2 C -4 -5, 10 -2, 12 6 C 4 10, -4 6, -2 -2 C -12 4, -12 22, 4 28 C 22 35, 42 22, 44 -4 C 46 -32, 22 -52, -10 -50 Z"
-            fill="url(#armSecondary)" opacity="0.88"/>
-      <path d="M 8 -58 C 44 -52, 60 -18, 48 16" fill="none" stroke="url(#armHighlight)" stroke-width="2" stroke-linecap="round" filter="url(#neonGlow)"/>
-    </g>
-
-    <g transform="rotate(240)">
-      <path d="M 0 -64 C 42 -64, 66 -28, 56 12 C 48 42, 18 52, -4 42 C -24 33, -28 12, -14 2 C -4 -5, 10 -2, 12 6 C 4 10, -4 6, -2 -2 C -12 4, -12 22, 4 28 C 22 35, 42 22, 44 -4 C 46 -32, 22 -52, -10 -50 Z"
-            fill="url(#armPrimary)" opacity="0.85"/>
-      <path d="M 8 -58 C 44 -52, 60 -18, 48 16" fill="none" stroke="url(#armHighlight)" stroke-width="2" stroke-linecap="round" filter="url(#neonGlow)"/>
-    </g>
-
-    <!-- Inner Singularity Ring & Photon Core -->
-    <circle cx="0" cy="0" r="15" fill="#030712" stroke="#38BDF8" stroke-width="1.8" filter="url(#neonGlow)"/>
-    <circle cx="0" cy="0" r="8" fill="#0EA5E9" opacity="0.85" filter="url(#neonGlow)"/>
-    <circle cx="0" cy="0" r="3.5" fill="#F0F9FF"/>
-
-    <!-- Orbiting Light Particles -->
-    <circle cx="48" cy="-42" r="2.2" fill="#7DD3FC" filter="url(#neonGlow)"/>
-    <circle cx="-58" cy="18" r="1.8" fill="#38BDF8" filter="url(#neonGlow)"/>
-    <circle cx="18" cy="56" r="1.6" fill="#60A5FA" opacity="0.85"/>
+  <!-- Thin Blue Laser Slightly Below Text, Exact Text Width (x=31..430, Right -> Left) -->
+  <g>
+    <polygon points="430,91.5 31,93.8 31,95.2 430,97.5" fill="url(#beamOuter)" filter="url(#beamBlur)"/>
+    <polygon points="430,93.2 31,94.1 31,94.9 430,95.8" fill="url(#beamMid)" filter="url(#softGlow)"/>
+    <line x1="430" y1="94.5" x2="31" y2="94.5" stroke="url(#beamCore)" stroke-width="1.2" stroke-linecap="round"/>
   </g>
-
-  <!-- Brand Typography -->
-  <g transform="translate(222, 108)">
-    <text x="0" y="0" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="60" font-weight="800" letter-spacing="8" fill="url(#textGrad)">VORTEX</text>
-    <text x="4" y="32" font-family="'JetBrains Mono', 'Fira Code', monospace" font-size="13.5" font-weight="600" letter-spacing="3.5" fill="#64748B">
-      GPU PATH TRACER · C++23 · OPTIX · OPENPBR
-    </text>
+  <polygon points="31,23 44,23 59,69 74,23 87,23 65,87 53,87" fill="url(#blackBlueText)"/>
+  <g transform="translate(132, 55)">
+    <polygon points="9.82,10.74 7.40,-5.98 15.46,-3.52" fill="#1D4ED8" fill-opacity="0.87" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="9.87,13.53 9.97,-5.19 18.40,-1.16" fill="#1D4ED8" fill-opacity="0.86" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="8.91,16.31 12.07,-3.81 20.49,1.90" fill="#122B66" fill-opacity="0.84" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="7.27,18.92 13.84,-1.89 21.84,5.51" fill="#122B66" fill-opacity="0.83" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="5.06,21.22 15.21,0.52 22.39,9.51" fill="#122B66" fill-opacity="0.81" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="2.39,23.10 16.07,3.35 22.07,13.73" fill="#122B66" fill-opacity="0.80" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-0.63,24.49 16.33,6.50 20.84,17.99" fill="#0B1B3E" fill-opacity="0.78" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-3.88,25.37 15.91,9.85 18.71,22.09" fill="#0B1B3E" fill-opacity="0.77" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-7.24,25.72 14.76,13.27 15.69,25.85" fill="#0B1B3E" fill-opacity="0.75" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-10.62,25.55 12.83,16.58 11.88,29.08" fill="#0B1B3E" fill-opacity="0.74" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-13.94,24.89 10.14,19.63 7.39,31.63" fill="#071024" fill-opacity="0.72" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-17.14,23.80 6.72,22.25 2.34,33.36" fill="#071024" fill-opacity="0.71" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-20.16,22.32 2.66,24.27 -3.07,34.16" fill="#071024" fill-opacity="0.69" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-22.98,20.50 -1.93,25.54 -8.69,33.97" fill="#071024" fill-opacity="0.68" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-25.59,18.36 -6.90,25.94 -14.30,32.76" fill="#030712" fill-opacity="0.66" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-27.98,15.95 -12.08,25.38 -19.72,30.55" fill="#030712" fill-opacity="0.65" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-30.16,13.28 -17.27,23.81 -24.77,27.38" fill="#030712" fill-opacity="0.63" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-32.11,10.33 -22.26,21.21 -29.27,23.34" fill="#030712" fill-opacity="0.62" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-14.21,3.14 1.48,9.40 -4.69,15.15" fill="#1D4ED8" fill-opacity="0.87" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-16.65,1.78 -0.49,11.23 -8.20,16.52" fill="#1D4ED8" fill-opacity="0.86" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-18.58,-0.44 -2.73,12.36 -11.89,16.79" fill="#122B66" fill-opacity="0.84" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-20.02,-3.16 -5.28,12.93 -15.69,16.16" fill="#122B66" fill-opacity="0.83" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-20.90,-6.23 -8.05,12.91 -19.43,14.64" fill="#122B66" fill-opacity="0.81" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-21.20,-9.48 -10.93,12.24 -22.93,12.25" fill="#122B66" fill-opacity="0.80" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="-20.90,-12.79 -13.79,10.89 -26.00,9.06" fill="#0B1B3E" fill-opacity="0.78" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-20.03,-16.04 -16.49,8.86 -28.49,5.15" fill="#0B1B3E" fill-opacity="0.77" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-18.65,-19.13 -18.87,6.15 -30.23,0.67" fill="#0B1B3E" fill-opacity="0.75" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-16.81,-21.97 -20.78,2.82 -31.13,-4.25" fill="#0B1B3E" fill-opacity="0.74" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-14.59,-24.52 -22.07,-1.04 -31.09,-9.42" fill="#071024" fill-opacity="0.72" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-12.05,-26.74 -22.63,-5.30 -30.06,-14.65" fill="#071024" fill-opacity="0.71" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="-9.25,-28.62 -22.35,-9.83 -28.04,-19.74" fill="#071024" fill-opacity="0.69" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-6.26,-30.15 -21.15,-14.44 -25.07,-24.51" fill="#071024" fill-opacity="0.68" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="-3.11,-31.34 -19.01,-18.94 -21.22,-28.77" fill="#030712" fill-opacity="0.66" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="0.18,-32.21 -15.94,-23.15 -16.60,-32.35" fill="#030712" fill-opacity="0.65" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="3.58,-32.75 -11.98,-26.86 -11.33,-35.14" fill="#030712" fill-opacity="0.63" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="7.10,-32.97 -7.24,-29.88 -5.58,-37.02" fill="#030712" fill-opacity="0.62" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="4.39,-13.88 -8.88,-3.41 -10.78,-11.63" fill="#1D4ED8" fill-opacity="0.87" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="6.78,-15.31 -9.48,-6.04 -10.21,-15.36" fill="#1D4ED8" fill-opacity="0.86" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="9.67,-15.87 -9.34,-8.55 -8.60,-18.69" fill="#122B66" fill-opacity="0.84" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="12.75,-15.76 -8.56,-11.04 -6.15,-21.67" fill="#122B66" fill-opacity="0.83" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="15.84,-14.99 -7.16,-13.43 -2.96,-24.15" fill="#122B66" fill-opacity="0.81" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="18.81,-13.62 -5.14,-15.59 0.85,-25.98" fill="#122B66" fill-opacity="0.80" stroke="#38BDF8" stroke-opacity="0.82" stroke-width="0.75"/>
+    <polygon points="21.53,-11.70 -2.54,-17.39 5.16,-27.05" fill="#0B1B3E" fill-opacity="0.78" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="23.91,-9.33 0.58,-18.71 9.78,-27.25" fill="#0B1B3E" fill-opacity="0.77" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="25.89,-6.59 4.11,-19.41 14.54,-26.52" fill="#0B1B3E" fill-opacity="0.75" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="27.44,-3.57 7.95,-19.40 19.25,-24.83" fill="#0B1B3E" fill-opacity="0.74" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="28.53,-0.37 11.93,-18.60 23.70,-22.21" fill="#071024" fill-opacity="0.72" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="29.18,2.94 15.91,-16.95 27.71,-18.71" fill="#071024" fill-opacity="0.71" stroke="#2563EB" stroke-opacity="0.55" stroke-width="0.75"/>
+    <polygon points="29.41,6.30 19.68,-14.44 31.12,-14.42" fill="#071024" fill-opacity="0.69" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="29.24,9.65 23.08,-11.10 33.76,-9.46" fill="#071024" fill-opacity="0.68" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="28.70,12.98 25.91,-6.99 35.52,-4.00" fill="#030712" fill-opacity="0.66" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="27.81,16.26 28.02,-2.23 36.32,1.80" fill="#030712" fill-opacity="0.65" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="26.58,19.48 29.25,3.05 36.10,7.76" fill="#030712" fill-opacity="0.63" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
+    <polygon points="25.00,22.64 29.50,8.67 34.85,13.67" fill="#030712" fill-opacity="0.62" stroke="#0F172A" stroke-opacity="0.45" stroke-width="0.75"/>
   </g>
+  <path d="M 181,23 H 212 C 224,23 231,30 231,41 C 231,50 226,56 217,58 L 232,87 H 218 L 205,60 H 193 V 87 H 181 Z M 193,33 V 50 H 210 C 216,50 219,47 219,41.5 C 219,36 216,33 210,33 Z" fill="url(#blackBlueText)"/>
+  <polygon points="247,23 297,23 297,34 278,34 278,87 266,87 266,34 247,34" fill="url(#blackBlueText)"/>
+  <polygon points="313,23 361,23 361,34 325,34 325,49 356,49 356,60 325,60 325,76 361,76 361,87 313,87" fill="url(#blackBlueText)"/>
+  <polygon points="377,23 391,23 403,45 415,23 429,23 410,54 430,87 416,87 403,64 390,87 376,87 396,54" fill="url(#blackBlueText)"/>
 </svg>

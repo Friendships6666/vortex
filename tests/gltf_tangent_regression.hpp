@@ -130,4 +130,45 @@ int test_gltf_tangents(vortex::OptixRenderer& renderer) {
     VORTEX_TEST_CHECK(flipped_delta > 8);
     return 0;
 }
+
+int test_hdri_alpha_interaction(vortex::OptixRenderer& renderer) {
+    using namespace vortex;
+    auto scene = load_gltf_memory(tangent_fixture(true));
+    VORTEX_TEST_CHECK(scene);
+    for (auto& surface : scene->art_pool.surfaces) {
+        auto* shader = std::get_if<OpenPbrShader>(&surface.surface);
+        VORTEX_TEST_CHECK(shader);
+        shader->normal_map = {};
+    }
+    TextureAsset sky{.id = 99, .width = 8, .height = 4, .format = PixelFormat::RGBA32F,
+                     .color_space = ColorSpace::Linear};
+    const std::vector<float> texels(8 * 4 * 4, 1.0F);
+    const auto* bytes = reinterpret_cast<const std::byte*>(texels.data());
+    sky.pixels.assign(bytes, bytes + texels.size() * sizeof(float));
+    scene->resource_pool.textures.push_back(std::move(sky));
+    scene->scene_settings.environment = {.kind = EnvironmentKind::HdriMap, .hdri = {.texture_id = 99}};
+    scene->scene_settings.denoiser.enabled = false;
+    scene->scene_settings.camera.position = {0, 0.35F, 4};
+    scene->scene_settings.camera.target = {0, 0.35F, 0};
+    scene->scene_settings.integrator.bounces.max_bounces = 1;
+    scene->scene_settings.integrator.clamping.clamp_indirect = 0.0F;
+    scene->render_settings = {.width = 48, .height = 48, .spp = 64};
+    std::vector<std::uint8_t> opaque(48 * 48 * 4), blend(opaque.size());
+    auto render = [&](auto& pixels) {
+        auto result = renderer.render_async(*scene);
+        return result && result->copy_to_host(pixels.data(), pixels.size());
+    };
+    VORTEX_TEST_CHECK(render(opaque));
+    const auto darkest = std::min_element(opaque.begin(), opaque.end());
+    VORTEX_TEST_CHECK(*darkest > 0 && *darkest < opaque.front());
+    // Unit coverage must be equivalent to opaque, even in the direct-only integrator.
+    for (auto& surface : scene->art_pool.surfaces) {
+        auto& shader = std::get<OpenPbrShader>(surface.surface);
+        shader.alpha_mode = AlphaMode::Blend;
+        shader.geometry_opacity = 1.0F;
+    }
+    VORTEX_TEST_CHECK(render(blend));
+    VORTEX_TEST_CHECK(opaque == blend);
+    return 0;
+}
 } // namespace

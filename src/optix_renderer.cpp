@@ -11,6 +11,8 @@ module;
 #include <optix_stubs.h>
 
 #include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +35,50 @@ module vortex;
 
 namespace vortex {
 namespace {
+
+std::vector<double> make_hdri_cdf(const internal::LoweredTexture& tex, gpu::GpuEnvironment& env) {
+    if (tex.format != PixelFormat::RGBA32F || tex.color_space != ColorSpace::Linear ||
+        !tex.width || !tex.height || tex.pixel_size() / 16 / tex.width < tex.height) return {};
+    const auto w = std::min(tex.width, 1024U);
+    const auto h = std::min(tex.height, 512U);
+    std::vector<double> cdf(static_cast<std::size_t>(w) * h + 1);
+    for (std::uint32_t y = 0; y < tex.height; ++y) {
+        const double lat_weight = std::sin(std::numbers::pi * (y + 0.5) / tex.height);
+        const auto row = static_cast<std::uint64_t>(y) * h / tex.height * w;
+        for (std::uint32_t x = 0; x < tex.width; ++x) {
+            float rgb[3];
+            std::memcpy(rgb, tex.pixel_data() + (static_cast<std::size_t>(y) * tex.width + x) * 16, sizeof(rgb));
+            const double lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+            if (std::isfinite(lum) && lum > 0.0) {
+                cdf[row + static_cast<std::uint64_t>(x) * w / tex.width + 1] += lum * lat_weight;
+            }
+        }
+    }
+    for (std::size_t i = 1; i < cdf.size(); ++i) cdf[i] += cdf[i - 1];
+    const double total = cdf.back();
+    if (!(total > 0.0) || !std::isfinite(total)) return {};
+    // Filtered texture lookups can be nonzero outside the occupied texel bins.
+    // Mix in a uniform solid-angle distribution to keep all directions sampleable.
+    constexpr double uniform_weight = 0.02;
+    const double theta_step = std::numbers::pi / h;
+    double top_cos = 1.0;
+    for (std::uint32_t y = 0; y < h; ++y) {
+        const double bottom_cos = std::cos((y + 1) * theta_step);
+        const double row_mass = (top_cos - bottom_cos) * 0.5;
+        const double row_start = (1.0 - top_cos) * 0.5;
+        const auto offset = static_cast<std::size_t>(y) * w;
+        for (std::uint32_t x = 1; x <= w; ++x) {
+            const double uniform_cdf = row_start + row_mass * x / w;
+            auto& entry = cdf[offset + x];
+            entry = (1.0 - uniform_weight) * (entry / total) + uniform_weight * uniform_cdf;
+        }
+        top_cos = bottom_cos;
+    }
+    cdf.back() = 1.0;
+    env.hdri_cdf_width = w;
+    env.hdri_cdf_height = h;
+    return cdf;
+}
 
 void cuda_check(const cudaError_t error, const char* expression) {
     if (error != cudaSuccess) {
@@ -753,6 +799,23 @@ RenderResult OptixRenderer::render_async(
     params.height = render_h;
     params.spp = settings.spp > 0 ? settings.spp : scene.scene_settings.integrator.samples_per_pixel;
     params.frame_index = impl_->frame_index;
+    auto environment = lowered.environment;
+    internal::AsyncDeviceBuffer hdri_cdf_buffer;
+    if (environment.kind == 1U && environment.hdri_enable_mis &&
+        environment.hdri_texture_index < lowered.textures.size() &&
+        environment.hdri_uv_offset[0] == 0.0f && environment.hdri_uv_offset[1] == 0.0f &&
+        !environment.atmo_enabled && lowered.volume_instances.empty() &&
+        lowered.integrator.kind == 0U && lowered.integrator.clamp_indirect == 0.0f &&
+        lowered.integrator.clamp_direct == 0.0f && !lowered.integrator.enable_nrc) {
+        const auto cdf = make_hdri_cdf(lowered.textures[environment.hdri_texture_index], environment);
+        if (!cdf.empty()) {
+            hdri_cdf_buffer.allocate(cdf.size() * sizeof(double), stream);
+            VORTEX_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(hdri_cdf_buffer.ptr()), cdf.data(),
+                                             cdf.size() * sizeof(double), cudaMemcpyHostToDevice, stream));
+            VORTEX_CUDA_CHECK(cudaStreamSynchronize(stream));
+            environment.hdri_cdf = hdri_cdf_buffer.ptr();
+        }
+    }
     params.scene = gpu::GpuScene{
         .meshes = impl_->ws_buf_meshes.ptr(),
         .mesh_count = static_cast<std::uint32_t>(gpu_meshes.size()),
@@ -780,7 +843,7 @@ RenderResult OptixRenderer::render_async(
         .volume_instance_count = static_cast<std::uint32_t>(lowered.volume_instances.size()),
         .camera = lowered.camera,
         .prev_camera = prev_camera,
-        .environment = lowered.environment,
+        .environment = environment,
         .integrator = lowered.integrator,
         .dlss = lowered.dlss,
         .ai_gen = lowered.ai_gen,

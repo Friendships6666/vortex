@@ -125,7 +125,9 @@ __device__ __forceinline__ bool vortex_openpbr_sample(
     vec3& out_weight,
     float& out_pdf,
     std::uint32_t& out_lobe_kind,
-    bool& out_transmission) {
+    bool& out_transmission,
+    bool& out_delta,
+    const float diffuse_scale) {
     OpenPBR_DiffuseSpecular ds_weight{};
     OpenPBR_BsdfLobeType sampled_type = OpenPBR_BsdfLobeTypeNone;
     ::openpbr_sample(prepared, rand3, out_light_dir, ds_weight, out_pdf, sampled_type);
@@ -133,7 +135,8 @@ __device__ __forceinline__ bool vortex_openpbr_sample(
         out_weight = vec3(0.0f);
         return false;
     }
-    out_weight = openpbr_get_sum_of_diffuse_specular(ds_weight);
+    out_weight = ds_weight.diffuse * diffuse_scale + ds_weight.specular;
+    out_delta = (sampled_type & OpenPBR_BsdfLobeTypeSpecular) != 0;
     out_lobe_kind = ((sampled_type & OpenPBR_BsdfLobeTypeDiffuse) != 0) ? 0U : 1U;
     out_transmission = (sampled_type & OpenPBR_BsdfLobeTypeTransmission) != 0;
     return true;

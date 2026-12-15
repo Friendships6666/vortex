@@ -8,6 +8,10 @@ module;
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+#ifdef VORTEX_HAS_WEBP
+#include <webp/decode.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -15,6 +19,7 @@ module;
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <span>
@@ -397,30 +402,74 @@ SceneLoadResult convert_cgltf_to_scene(
     Id next_tex_id = 1;
 
     auto acquire_tex_id = [&](const cgltf_texture* ctex, ColorSpace cs) -> Id {
-        if (ctex == nullptr || ctex->image == nullptr) {
+        if (ctex == nullptr) {
+            return 0U;
+        }
+        const cgltf_image* img = (ctex->image != nullptr) ? ctex->image : ctex->webp_image;
+        if (img == nullptr) {
             return 0U;
         }
         const TexKey key{ctex, cs};
         if (const auto it = tex_id_map.find(key); it != tex_id_map.end()) {
             return it->second;
         }
-        const cgltf_image* img = ctex->image;
         int w = 0, h = 0, comp = 0;
         stbi_uc* pixels = nullptr;
+        bool is_webp_alloc = false;
+        auto free_pixels = [&]() {
+            if (pixels == nullptr) return;
+#ifdef VORTEX_HAS_WEBP
+            if (is_webp_alloc) {
+                WebPFree(pixels);
+                pixels = nullptr;
+                return;
+            }
+#endif
+            stbi_image_free(pixels);
+            pixels = nullptr;
+        };
         if (img->buffer_view != nullptr && img->buffer_view->buffer != nullptr &&
             img->buffer_view->buffer->data != nullptr) {
             const auto* raw = static_cast<const stbi_uc*>(img->buffer_view->buffer->data) +
                               img->buffer_view->offset;
-            pixels = stbi_load_from_memory(
-                raw, static_cast<int>(img->buffer_view->size), &w, &h, &comp, 4);
+            const std::size_t raw_sz = img->buffer_view->size;
+            const bool want_webp = (ctex->has_webp != 0) ||
+                (img->mime_type != nullptr && std::strcmp(img->mime_type, "image/webp") == 0);
+            if (!want_webp) {
+                pixels = stbi_load_from_memory(raw, static_cast<int>(raw_sz), &w, &h, &comp, 4);
+            }
+#ifdef VORTEX_HAS_WEBP
+            if (pixels == nullptr) {
+                if (std::uint8_t* wp = WebPDecodeRGBA(raw, raw_sz, &w, &h); wp != nullptr) {
+                    pixels = wp;
+                    is_webp_alloc = true;
+                }
+            }
+#endif
         } else if (img->uri != nullptr && std::strncmp(img->uri, "data:", 5) != 0) {
             const std::filesystem::path img_path = base_dir.empty()
                 ? std::filesystem::path(img->uri)
                 : (base_dir / img->uri);
             pixels = stbi_load(img_path.string().c_str(), &w, &h, &comp, 4);
+#ifdef VORTEX_HAS_WEBP
+            if (pixels == nullptr) {
+                std::ifstream wfs(img_path, std::ios::binary | std::ios::ate);
+                if (wfs.is_open()) {
+                    const auto fsz = static_cast<std::size_t>(wfs.tellg());
+                    wfs.seekg(0);
+                    std::vector<std::uint8_t> wbytes(fsz);
+                    if (wfs.read(reinterpret_cast<char*>(wbytes.data()), static_cast<std::streamsize>(fsz))) {
+                        if (std::uint8_t* wp = WebPDecodeRGBA(wbytes.data(), wbytes.size(), &w, &h); wp != nullptr) {
+                            pixels = wp;
+                            is_webp_alloc = true;
+                        }
+                    }
+                }
+            }
+#endif
         }
         if (pixels == nullptr || w <= 0 || h <= 0) {
-            if (pixels != nullptr) stbi_image_free(pixels);
+            free_pixels();
             return 0U;
         }
 
@@ -437,7 +486,7 @@ SceneLoadResult convert_cgltf_to_scene(
         const std::size_t nbytes = static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U;
         ta.pixels.resize(nbytes);
         std::memcpy(ta.pixels.data(), pixels, nbytes);
-        stbi_image_free(pixels);
+        free_pixels();
 
         tex_id_map[key] = ta.id;
         scene.resource_pool.textures.push_back(std::move(ta));
@@ -536,16 +585,24 @@ SceneLoadResult convert_cgltf_to_scene(
             sh.specular_ior = mat.ior.ior;
         }
         if (mat.has_specular) {
-            const Vec4 sp_f{mat.specular.specular_color_factor[0], mat.specular.specular_color_factor[1], mat.specular.specular_color_factor[2], mat.specular.specular_factor};
-            if (auto tb = make_tex_binding(mat.specular.specular_texture, 3U, sp_f, ColorSpace::Linear)) {
-                sh.specular_weight = *tb;
-            } else {
-                sh.specular_weight = mat.specular.specular_factor;
-            }
-            if (auto tb = make_tex_binding(mat.specular.specular_color_texture, 0U, sp_f, ColorSpace::SRGB)) {
-                sh.specular_color = *tb;
-            } else {
-                sh.specular_color = Vec3{sp_f.x, sp_f.y, sp_f.z};
+            // In glTF 2.0 KHR_materials_specular, specularFactor only applies to dielectric surfaces,
+            // whereas OpenPBR multiplies base_metalness by specular_weight.
+            const float metal_f = mat.has_pbr_metallic_roughness ? mat.pbr_metallic_roughness.metallic_factor : 0.0F;
+            const bool pure_metal = mat.has_pbr_metallic_roughness &&
+                metal_f >= 0.999F &&
+                mat.pbr_metallic_roughness.metallic_roughness_texture.texture == nullptr;
+            if (!pure_metal) {
+                const Vec4 sp_f{mat.specular.specular_color_factor[0], mat.specular.specular_color_factor[1], mat.specular.specular_color_factor[2], mat.specular.specular_factor};
+                if (auto tb = make_tex_binding(mat.specular.specular_texture, 3U, sp_f, ColorSpace::Linear)) {
+                    sh.specular_weight = *tb;
+                } else {
+                    sh.specular_weight = mat.specular.specular_factor;
+                }
+                if (auto tb = make_tex_binding(mat.specular.specular_color_texture, 0U, sp_f, ColorSpace::SRGB)) {
+                    sh.specular_color = *tb;
+                } else {
+                    sh.specular_color = Vec3{sp_f.x, sp_f.y, sp_f.z};
+                }
             }
         }
         if (mat.has_clearcoat) {
@@ -574,7 +631,13 @@ SceneLoadResult convert_cgltf_to_scene(
                 sh.fuzz_color = Vec3{sh_f.x, sh_f.y, sh_f.z};
                 sh.fuzz_weight = (sh_f.x > 0.0F || sh_f.y > 0.0F || sh_f.z > 0.0F) ? 1.0F : 0.0F;
             }
-            sh.fuzz_roughness = mat.sheen.sheen_roughness_factor;
+            const float roughness = mat.sheen.sheen_roughness_factor;
+            if (auto tb = make_tex_binding(mat.sheen.sheen_roughness_texture, 3U,
+                                           {1.0F, 1.0F, 1.0F, roughness}, ColorSpace::Linear)) {
+                sh.fuzz_roughness = *tb;
+            } else {
+                sh.fuzz_roughness = roughness;
+            }
         }
         if (mat.has_transmission) {
             const Vec4 tr_f{mat.transmission.transmission_factor, 1.0F, 1.0F, 1.0F};

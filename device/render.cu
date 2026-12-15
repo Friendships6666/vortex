@@ -152,8 +152,12 @@ __device__ __forceinline__ vec3 triangle_geometric_normal(const HitUvContext& ct
         return vec3(dot(vec3(m[0], m[1], m[2]), v), dot(vec3(m[4], m[5], m[6]), v),
                     dot(vec3(m[8], m[9], m[10]), v));
     };
-    return normalize(cross(transform(load_vec3(mesh.positions_ptr, indices[1]) - p),
-                           transform(load_vec3(mesh.positions_ptr, indices[2]) - p)));
+    const vec3 face = cross(transform(load_vec3(mesh.positions_ptr, indices[1]) - p),
+                            transform(load_vec3(mesh.positions_ptr, indices[2]) - p));
+    // Keep the authored front side when the node transform reverses winding.
+    const bool mirrored = dot(vec3(m[0], m[1], m[2]),
+                              cross(vec3(m[4], m[5], m[6]), vec3(m[8], m[9], m[10]))) < 0.0f;
+    return normalize(mirrored ? -face : face);
 }
 
 // For opaque surfaces, keep the specular axis above the actual triangle.
@@ -408,6 +412,9 @@ __device__ __forceinline__ vortex::gpu::GpuOpenPbrShader evaluate_openpbr_textur
         s.fuzz_color[0] = tex_val.x;
         s.fuzz_color[1] = tex_val.y;
         s.fuzz_color[2] = tex_val.z;
+    }
+    if (sample_texture_rgba(s.fuzz_roughness_tex, ctx, tex_val)) {
+        s.fuzz_roughness = pick_channel(tex_val, s.fuzz_roughness_tex.channel);
     }
     if (sample_texture_rgba(s.transmission_weight_tex, ctx, tex_val)) {
         s.transmission_weight = pick_channel(tex_val, s.transmission_weight_tex.channel);
@@ -815,6 +822,50 @@ __device__ __forceinline__ vec3 eval_physical_sky(const vec3 dir, const vortex::
         sky += sun_col * (16.0f * env.sun_intensity);
     }
     return sky;
+}
+
+// Piecewise-constant density per steradian over the panorama cells.
+__device__ __forceinline__ double hdri_cell_area(unsigned int row, const vortex::gpu::GpuEnvironment& env) {
+    constexpr double pi = 3.14159265358979323846;
+    const float dy = static_cast<float>(pi) / env.hdri_cdf_height;
+    return (4.0 * pi / env.hdri_cdf_width) * sinf((row + 0.5f) * dy) * sinf(0.5f * dy);
+}
+
+__device__ __forceinline__ float hdri_direction_pdf(const vec3 dir, const vortex::gpu::GpuEnvironment& env) {
+    const vec3 d = rotate_yaw(dir, env.rotation_yaw_rad);
+    const float u = atan2f(d.z, d.x) * 0.1591549430918953f + 0.5f;
+    const float v = acosf(clamp(d.y, -1.0f, 1.0f)) * 0.3183098861837907f;
+    const auto w = env.hdri_cdf_width;
+    const auto row = min(static_cast<unsigned int>(v * env.hdri_cdf_height), env.hdri_cdf_height - 1U);
+    const auto col = min(static_cast<unsigned int>((u - floorf(u)) * w), w - 1U);
+    const auto i = row * w + col;
+    const auto* cdf = reinterpret_cast<const double*>(env.hdri_cdf);
+    return static_cast<float>((cdf[i + 1] - cdf[i]) / hdri_cell_area(row, env));
+}
+
+__device__ __forceinline__ vec3 sample_hdri(const vortex::gpu::GpuEnvironment& env, unsigned int& rng, float& pdf) {
+    constexpr double pi = 3.14159265358979323846;
+    const auto* cdf = reinterpret_cast<const double*>(env.hdri_cdf);
+    const auto w = env.hdri_cdf_width;
+    const auto random = [&rng]() {
+        rng = pcg_hash(rng);
+        return (double(rng) + 0.5) * 0x1p-32;
+    };
+    const double q = random();
+    unsigned int lo = 0, hi = w * env.hdri_cdf_height;
+    while (lo + 1U < hi) {
+        const auto mid = (lo + hi) / 2U;
+        if (cdf[mid] <= q) lo = mid;
+        else hi = mid;
+    }
+    const auto row = lo / w;
+    const float dy = static_cast<float>(pi) / env.hdri_cdf_height;
+    const double top = cosf(row * dy);
+    const double yy = top - random() * (top - cosf((row + 1) * dy));
+    const float phi = static_cast<float>(((lo % w + random()) / w - 0.5) * (2.0 * pi));
+    const float r = static_cast<float>(sqrt(fmax(0.0, 1.0 - yy * yy)));
+    pdf = static_cast<float>((cdf[lo + 1] - cdf[lo]) / hdri_cell_area(row, env));
+    return rotate_yaw(vec3(r * cosf(phi), static_cast<float>(yy), r * sinf(phi)), -env.rotation_yaw_rad);
 }
 
 __device__ __forceinline__ vec3 eval_environment(
@@ -1319,10 +1370,13 @@ __device__ __forceinline__ bool trace_shadow_ray(
     const vec3 origin,
     const vec3 dir,
     const float t_max,
-    const float rand_u = 0.5f) {
+    const float rand_u = 0.5f,
+    bool independent = false,
+    unsigned int shadow_rng = 0U) {
     vec3 cur_o = origin;
     float rem_t = t_max;
-    for (int step = 0; step < 8 && rem_t > 1.0e-4f; ++step) {
+    const int limit = independent ? 64 : 8;
+    for (int step = 0; step < limit && rem_t > 1.0e-4f; ++step) {
         unsigned int hit = 0U;
         unsigned int px = 0U, py = 0U, pz = 0U;
         unsigned int nx = 0U, ny = 0U, nz = 0U;
@@ -1376,7 +1430,8 @@ __device__ __forceinline__ bool trace_shadow_ray(
             raw_opacity = sh.geometry_opacity;
         }
 
-        const bool back_culled = !is_transmissive && double_sided == 0U && dot(outward_normal, -dir) < 0.0f;
+        const bool back_culled = !is_transmissive && double_sided == 0U &&
+                                 dot(triangle_geometric_normal(uv_ctx), dir) > 0.0f;
         bool transparent_pass = back_culled;
         if (!transparent_pass && alpha_mode != 0U) {
             const vec4 vtx_col = compute_hit_vertex_color(uv_ctx);
@@ -1384,7 +1439,13 @@ __device__ __forceinline__ bool trace_shadow_ray(
             if (alpha_mode == 1U) {
                 transparent_pass = (eff_alpha < alpha_cutoff);
             } else {
-                transparent_pass = (rand_u > eff_alpha);
+                if (independent) {
+                    shadow_rng = pcg_hash(shadow_rng);
+                    const float u = static_cast<float>(shadow_rng >> 8U) * 0x1p-24f;
+                    transparent_pass = u >= eff_alpha;
+                } else {
+                    transparent_pass = rand_u > eff_alpha;
+                }
             }
         }
 
@@ -1395,7 +1456,7 @@ __device__ __forceinline__ bool trace_shadow_ray(
         cur_o = hit_pos + dir * 1.0e-4f;
         rem_t -= (dist + 1.0e-4f);
     }
-    return false;
+    return independent && rem_t > 1.0e-4f;
 }
 
 __device__ __forceinline__ float agx_contrast_approx(const float x) {
@@ -1625,7 +1686,8 @@ extern "C" __global__ void __raygen__rg() {
     const std::uint32_t max_bounces = (integ.kind == 1U) ? 1U : (integ.max_bounces > 0 ? integ.max_bounces : 1U);
     const bool is_debug_mode = (integ.kind == 2U || integ.kind == 3U);
     const std::uint32_t effective_spp = is_debug_mode ? 1U : spp;
-    const bool use_ser = (integ.enable_ser != 0U);
+    // The HDRI MIS variant uses plain traversal until its SER path is validated.
+    const bool use_ser = integ.enable_ser != 0U && params.scene.environment.hdri_cdf == 0ULL;
     const bool use_dlss_jitter = (dlss.enabled != 0U && dlss.enable_subpixel_jitter != 0U);
 
     const unsigned int frame_seed = (integ.animate_seed != 0U || dlss.enabled != 0U)
@@ -1701,6 +1763,8 @@ extern "C" __global__ void __raygen__rg() {
         std::uint32_t glossy_depth = 0U;
         std::uint32_t transmission_depth = 0U;
         std::uint32_t last_lobe_kind = 1U;
+        float env_miss_weight = 1.0f;
+        unsigned int env_rng = pcg_hash(pixel_seed ^ (s * 0x9E3779B9U) ^ 0x6af3773dU);
         float cone_width = 0.0f;
         float cone_spread = (cam.projection == 0U)
             ? ((2.0f * cam.tan_half_fov_y / static_cast<float>(dim.y)) /
@@ -1712,7 +1776,11 @@ extern "C" __global__ void __raygen__rg() {
             continue;
         }
 
-        for (std::uint32_t bounce = 0; bounce < max_bounces; ++bounce) {
+        constexpr std::uint32_t max_consecutive_null_hits = 64U;
+        std::uint32_t null_hits = 0U;
+        // Separate stream: stacked layers must not reuse a Sobol/Halton variate.
+        unsigned int alpha_state = pcg_hash(pixel_seed ^ (s * 1973U) ^ 0xA511E9B3U);
+        for (std::uint32_t bounce = 0; bounce < max_bounces;) {
             unsigned int hit = 0U;
             unsigned int px = 0U, py = 0U, pz = 0U;
             unsigned int nx = 0U, ny = 0U, nz = 0U;
@@ -1749,7 +1817,7 @@ extern "C" __global__ void __raygen__rg() {
                     if (bounce == 0U) {
                         radiance += throughput * bg;
                     } else {
-                        indirect_radiance += throughput * bg;
+                        indirect_radiance += throughput * bg * env_miss_weight;
                     }
                 }
                 break;
@@ -1797,31 +1865,28 @@ extern "C" __global__ void __raygen__rg() {
             const std::uint32_t double_sided = is_anime ? anime.double_sided : shader.double_sided;
 
             // glTF 2.0 backface culling (when double_sided == false and not refractive)
-            if (!is_transmissive && double_sided == 0U && dot(outward_normal, view_dir) < 0.0f) {
-                ray_origin = hit_pos + ray_dir * 1.0e-4f;
-                --bounce;
-                continue;
-            }
+            const vec3 face_normal = triangle_geometric_normal(uv_ctx);
+            const bool front_face = dot(face_normal, view_dir) >= 0.0f;
+            bool skip_surface = !is_transmissive && double_sided == 0U && !front_face;
 
             // glTF 2.0 alphaMode (0=Opaque, 1=Mask, 2=Blend)
-            if (alpha_mode != 0U) {
+            if (!skip_surface && alpha_mode != 0U) {
                 const float raw_opacity = is_anime ? anime.opacity : shader.geometry_opacity;
                 const float eff_alpha = clamp(raw_opacity * base_tex_alpha * vtx_col.w, 0.0f, 1.0f);
                 if (alpha_mode == 1U) {
-                    if (eff_alpha < alpha_cutoff) {
-                        ray_origin = hit_pos + ray_dir * 1.0e-4f;
-                        --bounce;
-                        continue;
-                    }
-                } else if (eff_alpha < 0.999f) {
-                    const float u_alpha = sample_1d(integ.sampler, s, 60U + bounce, pixel_seed, rng_state);
-                    if (u_alpha > eff_alpha) {
-                        ray_origin = hit_pos + ray_dir * 1.0e-4f;
-                        --bounce;
-                        continue;
-                    }
+                    skip_surface = eff_alpha < alpha_cutoff;
+                } else if (eff_alpha < 1.0f) {
+                    alpha_state = pcg_hash(alpha_state);
+                    const float u_alpha = static_cast<float>(alpha_state >> 8U) * 0x1p-24f;
+                    skip_surface = u_alpha >= eff_alpha;
                 }
             }
+            if (skip_surface) {
+                if (++null_hits >= max_consecutive_null_hits) break;
+                ray_origin = hit_pos + ray_dir * 1.0e-4f;
+                continue;
+            }
+            null_hits = 0U;
 
             if (is_anime) {
                 anime.base_color[0] *= vtx_col.x;
@@ -1832,8 +1897,6 @@ extern "C" __global__ void __raygen__rg() {
                 shader.base_color[1] *= vtx_col.y;
                 shader.base_color[2] *= vtx_col.z;
             }
-            const vec3 face_normal = triangle_geometric_normal(uv_ctx);
-            const bool front_face = dot(face_normal, view_dir) >= 0.0f;
             const vec3 geom_normal = front_face ? face_normal : -face_normal;
 
             if (is_transmissive) {
@@ -1945,6 +2008,31 @@ extern "C" __global__ void __raygen__rg() {
 
             // Direct lighting (NEE) - unified single shadow/BSDF/tex2D tail to keep OptiX IR compact
             vec3 direct_radiance(0.0f);
+            const auto& hdri = params.scene.environment;
+            // Alpha has already selected a null event or an interacting surface.
+            // On the interacting branch, both techniques sample the same BSDF.
+            const bool env_nee = hdri.hdri_cdf != 0ULL &&
+                hdri.visible_to_diffuse && hdri.visible_to_glossy && !is_anime &&
+                shader.transmission_weight <= 0.0f && shader.diffuse_transmission_weight <= 0.0f &&
+                shader.subsurface_weight <= 0.0f &&
+                (integ.enable_reflective_caustics != 0U || diffuse_depth == 0U) &&
+                diffuse_depth < integ.diffuse_bounces && glossy_depth < integ.glossy_bounces;
+            if (env_nee) {
+                float light_pdf;
+                const vec3 L = sample_hdri(hdri, env_rng, light_pdf);
+                if (light_pdf > 0.0f && dot(geom_normal, L) > 0.0f) {
+                    const auto bsdf = ::openpbr_eval(prepared, L);
+                    const vec3 f = bsdf.diffuse * ao_factor + bsdf.specular;
+                    if (dot(f, f) > 0.0f) {
+                        ++rays_traced;
+                        if (!trace_shadow_ray(hit_pos + geom_normal * 1.0e-4f, L, 1.0e16f, 0.5f, true, env_rng)) {
+                            const float bsdf_pdf = bounce + 1U < max_bounces ? ::openpbr_pdf(prepared, L) : 0.0f;
+                            // Balance heuristic, with the light PDF canceled against the NEE estimator.
+                            direct_radiance += f * eval_environment(L, false, 1U) / (light_pdf + bsdf_pdf);
+                        }
+                    }
+                }
+            }
             const auto* lights = reinterpret_cast<const vortex::gpu::GpuLight*>(params.scene.lights);
             const auto* scene_tex = reinterpret_cast<const vortex::gpu::GpuTextureHandle*>(params.scene.textures);
             for (std::uint32_t li = 0; li < params.scene.light_count; ++li) {
@@ -2201,6 +2289,7 @@ extern "C" __global__ void __raygen__rg() {
             float pdf = 0.0f;
             std::uint32_t lobe_kind = 0U;
             bool sampled_transmission = false;
+            bool sampled_delta = false;
             if (is_anime) {
                 const float gi_w = fmaxf(anime.gi_receive_strength, anime.metalness * 0.65f);
                 if (gi_w <= 0.01f) {
@@ -2242,11 +2331,15 @@ extern "C" __global__ void __raygen__rg() {
                         shader.diffuse_transmission_color[2]);
                     lobe_kind = 0U;
                     sampled_transmission = true;
-                } else if (!vortex::device::vortex_openpbr_sample(prepared, rand3, next_dir, weight, pdf, lobe_kind, sampled_transmission)) {
+                } else if (!vortex::device::vortex_openpbr_sample(prepared, rand3, next_dir, weight, pdf, lobe_kind,
+                                sampled_transmission, sampled_delta, env_nee ? ao_factor : 1.0f)) {
                     break;
                 }
             }
             last_lobe_kind = lobe_kind;
+            env_miss_weight = env_nee && !sampled_delta
+                ? pdf / (pdf + hdri_direction_pdf(next_dir, hdri))
+                : 1.0f;
             cone_spread += (lobe_kind == 0U) ? 0.25f : (inputs.specular_roughness * 0.5f);
 
             const float outgoing_side = dot(next_dir, geom_normal);
@@ -2258,7 +2351,7 @@ extern "C" __global__ void __raygen__rg() {
             if (lobe_kind == 0U) {
                 if (diffuse_depth >= integ.diffuse_bounces) break;
                 ++diffuse_depth;
-                weight *= ao_factor;
+                if (!env_nee) weight *= ao_factor;
             } else if (sampled_transmission) {
                 if (transmission_depth >= integ.transmission_bounces) break;
                 ++transmission_depth;
@@ -2292,6 +2385,7 @@ extern "C" __global__ void __raygen__rg() {
             }
             ray_origin = hit_pos + geom_normal * (dot(next_dir, geom_normal) >= 0.0f ? 1.0e-4f : -1.0e-4f);
             ray_dir = next_dir;
+            ++bounce;
         }
 
         if (integ.clamp_indirect > 0.0f && !is_debug_mode) {

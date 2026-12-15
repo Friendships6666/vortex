@@ -200,8 +200,19 @@ int main() {
     const char* compare = std::getenv("VORTEX_HELMET_COMPARE");
     const char* amber_compare = std::getenv("VORTEX_AMBER_COMPARE");
     const bool amber = amber_compare != nullptr && std::string_view(amber_compare) == "1";
-    if (amber || (compare != nullptr && std::string_view(compare) == "1")) {
-        const auto asset = amber ? "assets/gltf/MosquitoInAmber.glb" : "assets/gltf/DamagedHelmet.glb";
+    const char* sofa_compare = std::getenv("VORTEX_SOFA_COMPARE");
+    const bool sofa = sofa_compare != nullptr && std::string_view(sofa_compare) == "1";
+    const char* shared_sky = std::getenv("VORTEX_SOFA_SHARED_SKY");
+    const bool sofa_sky = sofa && shared_sky != nullptr && std::string_view(shared_sky) == "1";
+    const char* first_surface = std::getenv("VORTEX_SOFA_HDRI_FIRST_SURFACE");
+    const bool sofa_first_surface = sofa_sky && first_surface != nullptr && std::string_view(first_surface) == "1";
+    VORTEX_TEST_CHECK(!sofa_first_surface || probe_ir == nullptr);
+    const char* direct = std::getenv("VORTEX_SOFA_DIRECT");
+    const bool sofa_direct = sofa && direct != nullptr && std::string_view(direct) == "1";
+    VORTEX_TEST_CHECK(!(sofa_sky && sofa_direct));
+    if (sofa || amber || (compare != nullptr && std::string_view(compare) == "1")) {
+        const std::string name = sofa ? "SheenWoodLeatherSofa" : amber ? "MosquitoInAmber" : "DamagedHelmet";
+        const auto asset = "assets/gltf/" + name + ".glb";
         const auto asset_path = std::filesystem::path(asset);
         auto loaded = load_gltf_file((std::filesystem::exists(asset_path) ? asset_path : ".." / asset_path).string());
         VORTEX_TEST_CHECK(loaded.has_value());
@@ -214,10 +225,39 @@ int main() {
         helmet.scene_settings.environment = {
             .kind = EnvironmentKind::ConstantColor, .background_color = {0.5F, 0.5F, 0.5F},
         };
+        if (sofa_sky) {
+            constexpr std::uint32_t width = 4096, height = 2048;
+            constexpr std::streamsize bytes = static_cast<std::streamsize>(width) * height * 4 * sizeof(float);
+            const auto sky = std::filesystem::path("output/cycles_sky_vortex_uv.rgba32f");
+            std::ifstream file(std::filesystem::exists(sky) ? sky : ".." / sky, std::ios::binary | std::ios::ate);
+            VORTEX_TEST_CHECK(file.is_open() && file.tellg() == bytes);
+            Id texture_id = 1;
+            for (const auto& texture : helmet.resource_pool.textures) texture_id = std::max(texture_id, texture.id + 1);
+            TextureAsset sky_texture{.id = texture_id, .width = width, .height = height,
+                .format = PixelFormat::RGBA32F, .color_space = ColorSpace::Linear, .wrap_v = WrapMode::Clamp,
+                .pixels = std::vector<std::byte>(bytes)};
+            file.seekg(0);
+            VORTEX_TEST_CHECK(file.read(reinterpret_cast<char*>(sky_texture.pixels.data()), bytes));
+            helmet.resource_pool.textures.push_back(std::move(sky_texture));
+            helmet.scene_settings.environment = {.kind = EnvironmentKind::HdriMap, .hdri = {.texture_id = texture_id}};
+            helmet.scene_settings.integrator.clamping.clamp_indirect = 0.0F;
+            helmet.render_settings.spp = 512;
+            if (sofa_first_surface) helmet.scene_settings.integrator.bounces.max_bounces = 1;
+        }
         helmet.light_pool.lights.clear();
+        if (sofa_direct) {
+            helmet.scene_settings.environment.background_color = {};
+            helmet.scene_settings.integrator.bounces.max_bounces = 1;
+            helmet.render_settings.spp = 128;
+            helmet.light_pool.lights.push_back({
+                .id = 1, .shape = DirectionalLight{.angular_diameter = 0.0F},
+                .transform_row_major = Mat4{{1, 0, 0, 0, 0, 0.8F, 0.6F, 0, 0, -0.6F, 0.8F, 0, 0, 0, 0, 1}},
+            });
+        }
         const char* ablation = std::getenv("VORTEX_HELMET_ABLATION");
         const std::string_view mode = ablation == nullptr ? "" : ablation;
-        VORTEX_TEST_CHECK(mode.empty() || mode == "normal" || mode == "ao" || mode == "emission" || mode == "metallic" || mode == "flip_normal_y" || mode == "flip_normal_x");
+        VORTEX_TEST_CHECK(mode.empty() || mode == "normal" || mode == "ao" || mode == "emission" || mode == "metallic" || mode == "flip_normal_y" || mode == "flip_normal_x" ||
+                          (sofa && (mode == "sheen" || mode == "fringe_two_sided")));
         if (probe_ir != nullptr) {
             helmet.scene_settings.integrator.kind = IntegratorKind::DebugNormal;
             helmet.scene_settings.integrator.clamping.sample_jitter = 0.0F;
@@ -236,6 +276,8 @@ int main() {
                 if (mode == "ao") pbr->occlusion_strength = 0.0F;
                 if (mode == "emission") pbr->emission_luminance = 0.0F;
                 if (mode == "metallic") pbr->base_metalness = 0.0F;
+                if (mode == "sheen") pbr->fuzz_weight = 0.0F;
+                if (mode == "fringe_two_sided" && pbr->alpha_mode == AlphaMode::Blend) pbr->double_sided = true;
             }
         }
         const auto& camera = helmet.scene_settings.camera;
@@ -246,17 +288,20 @@ int main() {
         auto receipt = renderer.render_async(helmet);
         VORTEX_TEST_CHECK(receipt.has_value());
         VORTEX_TEST_CHECK(receipt->copy_to_host(pixels.data(), pixels.size()).has_value());
-        auto output = std::string(amber ? "output/vortex_MosquitoInAmber_controlled" : "output/vortex_DamagedHelmet_controlled");
+        auto output = "output/vortex_" + name + "_controlled";
+        if (sofa_sky) output += "_shared_sky";
+        if (sofa_first_surface) output += "_first_surface";
+        if (sofa_direct) output += "_direct";
         if (probe_ir != nullptr) output += "_world_normal";
         if (!mode.empty()) output += "_" + std::string(mode);
         output += ".png";
         VORTEX_TEST_CHECK(save_png(output.c_str(), pixels, 960, 540));
-        std::cout << "[Vortex] Controlled " << (amber ? "MosquitoInAmber" : "DamagedHelmet")
-                  << " (960x540, 64 spp): " << output << '\n';
+        std::cout << "[Vortex] Controlled " << name
+                  << " (960x540, " << helmet.render_settings.spp << " spp): " << output << '\n';
         return 0;
     }
 
-    if (test_gltf_tangents(renderer) != 0) return 1;
+    if (test_gltf_tangents(renderer) != 0 || test_hdri_alpha_interaction(renderer) != 0) return 1;
 
     MeshAsset floor_quad = make_quad(
         1,
@@ -452,6 +497,11 @@ int main() {
         {"ABeautifulGame", "assets/gltf/ABeautifulGame.glb", "output/vortex_ABeautifulGame.png", 0.0F, false, true},
         {"DragonAttenuation", "assets/gltf/DragonAttenuation.glb", "output/vortex_DragonAttenuation.png", 0.0F, false, true},
         {"AntiqueCamera", "assets/gltf/AntiqueCamera.glb", "output/vortex_AntiqueCamera.png", 0.0F, false, true},
+        {"CommercialRefrigerator", "assets/gltf/CommercialRefrigerator.glb", "output/vortex_CommercialRefrigerator.png", 0.0F, false, true},
+        {"SheenWoodLeatherSofa", "assets/gltf/SheenWoodLeatherSofa.glb", "output/vortex_SheenWoodLeatherSofa.png", 0.0F, false, false},
+        {"Kitchen", "assets/gltf/kitchen/kitchen_extended.gltf", "output/vortex_Kitchen.png", 0.5F, false, true},
+        {"Classroom", "assets/gltf/classroom/classroom_extended.gltf", "output/vortex_Classroom.png", 0.5F, false, false},
+        {"Bathroom", "assets/gltf/bathroom/bathroom_extended.gltf", "output/vortex_Bathroom.png", 0.5F, false, true},
     };
 
     for (const auto& c : cases) {

@@ -660,6 +660,7 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
                     .coat_roughness_tex = lower_art_param_tex(s.coat_roughness, tex_index_by_id),
                     .fuzz_weight_tex = lower_art_param_tex(s.fuzz_weight, tex_index_by_id),
                     .fuzz_color_tex = lower_art_param_tex(s.fuzz_color, tex_index_by_id),
+                    .fuzz_roughness_tex = lower_art_param_tex(s.fuzz_roughness, tex_index_by_id),
                     .transmission_weight_tex = lower_art_param_tex(s.transmission_weight, tex_index_by_id),
                     .transmission_color_tex = lower_art_param_tex(s.transmission_color, tex_index_by_id),
                     .thin_film_weight_tex = lower_art_param_tex(s.thin_film_weight, tex_index_by_id),

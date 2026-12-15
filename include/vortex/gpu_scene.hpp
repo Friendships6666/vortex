@@ -115,6 +115,7 @@ struct GpuOpenPbrShader {
     GpuTextureBinding coat_roughness_tex{};
     GpuTextureBinding fuzz_weight_tex{};
     GpuTextureBinding fuzz_color_tex{};
+    GpuTextureBinding fuzz_roughness_tex{};
     GpuTextureBinding transmission_weight_tex{};
     GpuTextureBinding transmission_color_tex{};
     GpuTextureBinding thin_film_weight_tex{};
@@ -357,6 +358,9 @@ struct GpuEnvironment {
     float hdri_uv_offset[2]{0.0F, 0.0F};
     std::uint32_t hdri_enable_mis{1U};
     float hdri_clamp_max_luminance{0.0F};
+    std::uint64_t hdri_cdf{};
+    std::uint32_t hdri_cdf_width{};
+    std::uint32_t hdri_cdf_height{};
 
     // PhysicalSky
     float sun_dir[3]{0.0F, 0.5F, -0.8660254F};

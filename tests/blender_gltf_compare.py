@@ -109,7 +109,8 @@ def write_vortex_display_png(exr_path, png_path):
         output.write(chunk(b"IEND", b""))
 
 
-def render_glb(name, path, out_path, add_fill_light, controlled=False, material_probe=None):
+def render_glb(name, path, out_path, add_fill_light, controlled=False, material_probe=None,
+               shared_sky=False, direct=False, first_surface=False):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     setup_cycles_device(require_gpu=controlled)
 
@@ -122,8 +123,8 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     scene.render.resolution_x = 960
     scene.render.resolution_y = 540
     scene.render.resolution_percentage = 100
-    scene.cycles.samples = 64 if controlled else 32
-    scene.cycles.max_bounces = 6
+    scene.cycles.samples = 512 if shared_sky else 64 if controlled else 32
+    scene.cycles.max_bounces = 0 if first_surface else 6
     scene.cycles.use_denoising = not controlled
     if controlled:
         scene.cycles.use_adaptive_sampling = False
@@ -143,6 +144,13 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     if controlled:
         bg.inputs["Strength"].default_value = 1.0
         bg.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)
+        if shared_sky:
+            sky = nt.nodes.new("ShaderNodeTexEnvironment")
+            sky.image = bpy.data.images.load(os.path.abspath("output/cycles_sky_vortex_uv.exr"))
+            sky.interpolation = "Linear"
+            # Cycles' longitude convention matches the bake after (x, -z, y).
+            nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
+            scene.cycles.sample_clamp_indirect = 0.0
         for obj in tuple(scene.objects):
             if obj.type == "LIGHT":
                 bpy.data.objects.remove(obj, do_unlink=True)
@@ -174,6 +182,17 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
     scene.camera = cam_obj
 
+    if direct:
+        scene.cycles.samples = 128
+        scene.cycles.max_bounces = 0
+        bg.inputs["Color"].default_value = (0, 0, 0, 1)
+        lamp = bpy.data.lights.new("Direct probe", type="SUN")
+        lamp.energy = 1.0
+        lamp.angle = 0.0
+        obj = bpy.data.objects.new("Direct probe", lamp)
+        scene.collection.objects.link(obj)
+        obj.rotation_euler = Vector((0, 0.8, -0.6)).to_track_quat("-Z", "Y").to_euler()
+
     if add_fill_light:
         ldata = bpy.data.lights.new("Fill", type="POINT")
         ldata.energy = 180.0
@@ -202,7 +221,40 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
 
 if __name__ == "__main__":
     os.makedirs("output", exist_ok=True)
-    if os.environ.get("VORTEX_AMBER_COMPARE") == "1":
+    if os.environ.get("VORTEX_SOFA_COMPARE") == "1":
+        name = "SheenWoodLeatherSofa"
+        shared_sky = os.environ.get("VORTEX_SOFA_SHARED_SKY") == "1"
+        suffix = "_shared_sky" if shared_sky else ""
+        first_surface = shared_sky and os.environ.get("VORTEX_SOFA_HDRI_FIRST_SURFACE") == "1"
+        if first_surface:
+            suffix += "_first_surface"
+        direct = os.environ.get("VORTEX_SOFA_DIRECT") == "1"
+        if direct and shared_sky:
+            raise ValueError("Direct and shared-sky probes are mutually exclusive")
+        if direct:
+            suffix += "_direct"
+        mode = os.environ.get("VORTEX_HELMET_ABLATION", "")
+
+        def disable_material_input():
+            for material in bpy.data.materials:
+                if material.node_tree is None:
+                    continue
+                for node in material.node_tree.nodes:
+                    if node.type == "BSDF_PRINCIPLED":
+                        socket = node.inputs["Sheen Weight" if mode == "sheen" else "Normal"]
+                        for link in list(socket.links):
+                            material.node_tree.links.remove(link)
+                        if mode == "sheen":
+                            socket.default_value = 0.0
+
+        ablate = mode in ("sheen", "normal")
+        if ablate:
+            suffix += "_" + mode
+        render_glb(name, f"assets/gltf/{name}.glb", f"output/blender_{name}_controlled{suffix}.png",
+                   False, controlled=True, shared_sky=shared_sky, direct=direct,
+                   first_surface=first_surface,
+                   material_probe=disable_material_input if ablate else None)
+    elif os.environ.get("VORTEX_AMBER_COMPARE") == "1":
         name, path, _, _ = ASSETS[2]
         render_glb(name, path, "output/blender_MosquitoInAmber_controlled.png", False, controlled=True)
     elif os.environ.get("VORTEX_HELMET_COMPARE") == "1":
