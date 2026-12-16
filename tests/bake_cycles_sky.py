@@ -1,7 +1,8 @@
 """Bake comparison sky: blender -b -t 4 --python-exit-code 1 --python tests/bake_cycles_sky.py."""
 
+import argparse
 import math
-import os
+import sys
 from pathlib import Path
 
 import bpy
@@ -10,9 +11,12 @@ from mathutils import Matrix
 
 
 def main():
-    width = int(os.getenv("VORTEX_SKY_WIDTH", "4096"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--width", type=int, default=4096)
+    args, _ = parser.parse_known_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    width = args.width
     if width < 64 or width % 2:
-        raise ValueError("VORTEX_SKY_WIDTH must be even and at least 64")
+        raise ValueError("width must be even and at least 64")
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.engine = "CYCLES"

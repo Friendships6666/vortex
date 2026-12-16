@@ -166,12 +166,12 @@ struct IntegratorBounces {
 };
 
 struct IntegratorSampling {
-    SamplerKind sampler{SamplerKind::Pcg};
+    SamplerKind sampler{SamplerKind::Sobol};
     bool adaptive_sampling{};
     float adaptive_threshold{0.01F};
     std::uint32_t adaptive_min_samples{16};
-    std::uint32_t rr_start_bounce{2};
-    float rr_min_survival{0.05F};
+    std::uint32_t rr_start_bounce{3};
+    float rr_min_survival{0.25F};
 };
 
 struct IntegratorClamping {

@@ -340,6 +340,8 @@ struct OptixRenderer::Impl {
     std::uint64_t prev_scene_hash{0};
     internal::AsyncDeviceBuffer prev_history_hdr;
     internal::AsyncDeviceBuffer nrc_hash_buf;
+    internal::AsyncDeviceBuffer ws_guide_buf;
+    internal::AsyncDeviceBuffer ws_guide_train_buf;
 
     // Persistent OptiX Denoiser cache (avoids recreating denoiser + setup every frame)
     OptixDenoiser cached_denoiser{nullptr};
@@ -781,6 +783,65 @@ RenderResult OptixRenderer::render_async(
         }
     }
 
+    constexpr std::uint32_t kGuideGridSize = 32768U;
+    const bool use_path_guiding =
+        (lowered.integrator.enable_path_guiding != 0U && lowered.integrator.kind == gpu::GpuIntegratorKind::PathTracing);
+    float guide_cell_size = 0.35F;
+    if (use_path_guiding) {
+        const std::size_t guide_bytes = static_cast<std::size_t>(kGuideGridSize) * sizeof(gpu::GpuPathGuideCell);
+        if (impl_->ws_guide_buf.size() != guide_bytes) {
+            impl_->ws_guide_buf.allocate(guide_bytes, stream);
+        }
+        if (impl_->ws_guide_train_buf.size() != guide_bytes) {
+            impl_->ws_guide_train_buf.allocate(guide_bytes, stream);
+        }
+        VORTEX_CUDA_CHECK(cudaMemsetAsync(
+            reinterpret_cast<void*>(impl_->ws_guide_buf.ptr()), 0, guide_bytes, stream));
+        VORTEX_CUDA_CHECK(cudaMemsetAsync(
+            reinterpret_cast<void*>(impl_->ws_guide_train_buf.ptr()), 0, guide_bytes, stream));
+
+        std::vector<std::array<float, 6>> mesh_aabbs(lowered.meshes.size(), {1.0e30F, 1.0e30F, 1.0e30F, -1.0e30F, -1.0e30F, -1.0e30F});
+        std::vector<bool> mesh_has_pts(lowered.meshes.size(), false);
+        for (std::size_t mi = 0; mi < lowered.meshes.size(); ++mi) {
+            for (const auto& p : lowered.meshes[mi].positions) {
+                mesh_aabbs[mi][0] = std::min(mesh_aabbs[mi][0], p.x);
+                mesh_aabbs[mi][1] = std::min(mesh_aabbs[mi][1], p.y);
+                mesh_aabbs[mi][2] = std::min(mesh_aabbs[mi][2], p.z);
+                mesh_aabbs[mi][3] = std::max(mesh_aabbs[mi][3], p.x);
+                mesh_aabbs[mi][4] = std::max(mesh_aabbs[mi][4], p.y);
+                mesh_aabbs[mi][5] = std::max(mesh_aabbs[mi][5], p.z);
+                mesh_has_pts[mi] = true;
+            }
+        }
+        float bmin[3]{1.0e30F, 1.0e30F, 1.0e30F};
+        float bmax[3]{-1.0e30F, -1.0e30F, -1.0e30F};
+        bool has_bounds = false;
+        for (const auto& inst : lowered.instances) {
+            if (inst.mesh_index >= lowered.meshes.size() || !mesh_has_pts[inst.mesh_index]) continue;
+            const auto& aabb = mesh_aabbs[inst.mesh_index];
+            const float* m = inst.transform_row_major;
+            for (int corner = 0; corner < 8; ++corner) {
+                const float lx = (corner & 1) ? aabb[3] : aabb[0];
+                const float ly = (corner & 2) ? aabb[4] : aabb[1];
+                const float lz = (corner & 4) ? aabb[5] : aabb[2];
+                const float wx = m[0] * lx + m[1] * ly + m[2] * lz + m[3];
+                const float wy = m[4] * lx + m[5] * ly + m[6] * lz + m[7];
+                const float wz = m[8] * lx + m[9] * ly + m[10] * lz + m[11];
+                bmin[0] = std::min(bmin[0], wx); bmax[0] = std::max(bmax[0], wx);
+                bmin[1] = std::min(bmin[1], wy); bmax[1] = std::max(bmax[1], wy);
+                bmin[2] = std::min(bmin[2], wz); bmax[2] = std::max(bmax[2], wz);
+                has_bounds = true;
+            }
+        }
+        if (has_bounds) {
+            const float dx = bmax[0] - bmin[0];
+            const float dy = bmax[1] - bmin[1];
+            const float dz = bmax[2] - bmin[2];
+            const float diag = std::sqrt(dx * dx + dy * dy + dz * dz);
+            guide_cell_size = std::clamp(diag * 0.035F, 0.08F, 2.5F);
+        }
+    }
+
     gpu::LaunchParams params{};
     params.traversable = ias_handle;
     params.output_rgba8 = postprocess_writes_rgba8 ? 0ULL : state->output_buf.ptr();
@@ -795,19 +856,35 @@ RenderResult OptixRenderer::render_async(
     params.object_id_buffer = object_id_buf.ptr();
     params.nrc_hash_table = (lowered.integrator.enable_nrc != 0U) ? impl_->nrc_hash_buf.ptr() : 0ULL;
     params.nrc_hash_size = (lowered.integrator.enable_nrc != 0U) ? kNrcHashSize : 0U;
+    params.path_guide_cells = use_path_guiding ? impl_->ws_guide_buf.ptr() : 0ULL;
+    params.path_guide_train_cells = use_path_guiding ? impl_->ws_guide_train_buf.ptr() : 0ULL;
+    params.path_guide_size = use_path_guiding ? kGuideGridSize : 0U;
+    params.path_guide_cell_size = guide_cell_size;
+    params.path_guide_pass = 0U;
+    params.path_guide_final_pass = 1U;
+    params.sample_offset = 0U;
     params.width = render_w;
     params.height = render_h;
     params.spp = settings.spp > 0 ? settings.spp : scene.scene_settings.integrator.samples_per_pixel;
     params.frame_index = impl_->frame_index;
     auto environment = lowered.environment;
     internal::AsyncDeviceBuffer hdri_cdf_buffer;
-    if (environment.kind == 1U && environment.hdri_enable_mis &&
-        environment.hdri_texture_index < lowered.textures.size() &&
-        environment.hdri_uv_offset[0] == 0.0f && environment.hdri_uv_offset[1] == 0.0f &&
-        !environment.atmo_enabled && lowered.volume_instances.empty() &&
-        lowered.integrator.kind == 0U && lowered.integrator.clamp_indirect == 0.0f &&
+    if (environment.hdri_enable_mis && !environment.atmo_enabled && lowered.volume_instances.empty() &&
+        lowered.integrator.kind == gpu::GpuIntegratorKind::PathTracing && lowered.integrator.clamp_indirect == 0.0f &&
         lowered.integrator.clamp_direct == 0.0f && !lowered.integrator.enable_nrc) {
-        const auto cdf = make_hdri_cdf(lowered.textures[environment.hdri_texture_index], environment);
+        std::vector<double> cdf;
+        if (environment.kind == gpu::GpuEnvironmentKind::ConstantColor && environment.intensity > 0.0f &&
+            std::max({environment.background_color[0] * environment.tint[0],
+                      environment.background_color[1] * environment.tint[1],
+                      environment.background_color[2] * environment.tint[2]}) > 0.0f) {
+            // One cell spanning the whole sphere gives a uniform solid-angle PDF.
+            environment.hdri_cdf_width = 1;
+            environment.hdri_cdf_height = 1;
+            cdf = {0.0, 1.0};
+        } else if (environment.kind == gpu::GpuEnvironmentKind::HdriMap && environment.hdri_texture_index < lowered.textures.size() &&
+                   environment.hdri_uv_offset[0] == 0.0f && environment.hdri_uv_offset[1] == 0.0f) {
+            cdf = make_hdri_cdf(lowered.textures[environment.hdri_texture_index], environment);
+        }
         if (!cdf.empty()) {
             hdri_cdf_buffer.allocate(cdf.size() * sizeof(double), stream);
             VORTEX_CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(hdri_cdf_buffer.ptr()), cdf.data(),
@@ -816,6 +893,19 @@ RenderResult OptixRenderer::render_async(
             environment.hdri_cdf = hdri_cdf_buffer.ptr();
         }
     }
+    internal::AsyncDeviceBuffer emissive_tris_buf;
+    internal::AsyncDeviceBuffer emissive_cdf_buf;
+    if (!lowered.emissive_tris.empty()) {
+        emissive_tris_buf.upload(lowered.emissive_tris, stream);
+        emissive_cdf_buf.upload(lowered.emissive_cdf, stream);
+    }
+    internal::AsyncDeviceBuffer light_tree_nodes_buf;
+    internal::AsyncDeviceBuffer light_tree_indices_buf;
+    if (!lowered.light_tree_nodes.empty()) {
+        light_tree_nodes_buf.upload(lowered.light_tree_nodes, stream);
+        light_tree_indices_buf.upload(lowered.light_tree_indices, stream);
+    }
+
     params.scene = gpu::GpuScene{
         .meshes = impl_->ws_buf_meshes.ptr(),
         .mesh_count = static_cast<std::uint32_t>(gpu_meshes.size()),
@@ -837,6 +927,13 @@ RenderResult OptixRenderer::render_async(
         .texture_count = static_cast<std::uint32_t>(gpu_textures.size()),
         .lights = impl_->ws_buf_lights.ptr(),
         .light_count = static_cast<std::uint32_t>(lowered.lights.size()),
+        .emissive_tris = emissive_tris_buf.ptr(),
+        .emissive_cdf = emissive_cdf_buf.ptr(),
+        .emissive_tri_count = static_cast<std::uint32_t>(lowered.emissive_tris.size()),
+        .emissive_total_power = lowered.emissive_total_power,
+        .light_tree_nodes = light_tree_nodes_buf.ptr(),
+        .light_tree_indices = light_tree_indices_buf.ptr(),
+        .light_tree_node_count = static_cast<std::uint32_t>(lowered.light_tree_nodes.size()),
         .volume_arts = impl_->ws_buf_volume_arts.ptr(),
         .volume_art_count = static_cast<std::uint32_t>(lowered.volume_arts.size()),
         .volume_instances = impl_->ws_buf_volume_instances.ptr(),
@@ -850,12 +947,43 @@ RenderResult OptixRenderer::render_async(
         .anti_aliasing = lowered.anti_aliasing,
     };
 
-    impl_->ws_params_buf.upload_one(params, stream);
-
-    // 5. Async OptiX ray-tracing launch at internal render resolution
-    VORTEX_OPTIX_CHECK(optixLaunch(
-        impl_->pipeline, cu_stream, impl_->ws_params_buf.ptr(), sizeof(params), &impl_->cached_sbt,
-        render_w, render_h, 1));
+    // 5. Async OptiX ray-tracing launch (progressive 4-pass online Path Guiding when enabled)
+    const std::uint32_t total_spp = std::max(params.spp, 1U);
+    if (use_path_guiding && total_spp >= 16U) {
+        const std::uint32_t p0 = std::max(4U, total_spp / 8U);
+        const std::uint32_t p1 = std::max(4U, total_spp / 4U);
+        const std::uint32_t p2 = std::max(4U, total_spp / 4U);
+        const std::uint32_t p3 = (total_spp > p0 + p1 + p2) ? (total_spp - p0 - p1 - p2) : 0U;
+        const std::uint32_t pass_spps[4] = {p0, p1, p2, p3};
+        const std::uint64_t final_rgba8 = params.output_rgba8;
+        std::uint32_t offset = 0U;
+        for (std::uint32_t pass = 0U; pass < 4U; ++pass) {
+            if (pass_spps[pass] == 0U) continue;
+            const bool is_last = (offset + pass_spps[pass] >= total_spp);
+            params.spp = pass_spps[pass];
+            params.sample_offset = offset;
+            params.path_guide_pass = pass;
+            params.path_guide_final_pass = is_last ? 1U : 0U;
+            params.output_rgba8 = is_last ? final_rgba8 : 0ULL;
+            impl_->ws_params_buf.upload_one(params, stream);
+            VORTEX_OPTIX_CHECK(optixLaunch(
+                impl_->pipeline, cu_stream, impl_->ws_params_buf.ptr(), sizeof(params), &impl_->cached_sbt,
+                render_w, render_h, 1));
+            if (!is_last) {
+                const std::size_t guide_bytes = static_cast<std::size_t>(kGuideGridSize) * sizeof(gpu::GpuPathGuideCell);
+                VORTEX_CUDA_CHECK(cudaMemcpyAsync(
+                    reinterpret_cast<void*>(impl_->ws_guide_buf.ptr()),
+                    reinterpret_cast<const void*>(impl_->ws_guide_train_buf.ptr()),
+                    guide_bytes, cudaMemcpyDeviceToDevice, stream));
+            }
+            offset += pass_spps[pass];
+        }
+    } else {
+        impl_->ws_params_buf.upload_one(params, stream);
+        VORTEX_OPTIX_CHECK(optixLaunch(
+            impl_->pipeline, cu_stream, impl_->ws_params_buf.ptr(), sizeof(params), &impl_->cached_sbt,
+            render_w, render_h, 1));
+    }
 
     // 6. Optional async OptiX AI Denoiser + DLSS Reconstruction / Upscaling + CUDA tonemap pass
     float avg_luminance = 0.18F;

@@ -51,6 +51,11 @@ struct LoweredScene {
     std::vector<gpu::GpuAnimeShader> anime_shaders;
     std::vector<gpu::GpuMaskedMixShader> masked_mix_shaders;
     std::vector<gpu::GpuLight> lights;
+    std::vector<gpu::GpuEmissiveTri> emissive_tris;
+    std::vector<float> emissive_cdf;
+    float emissive_total_power{};
+    std::vector<gpu::GpuLightTreeNode> light_tree_nodes;
+    std::vector<std::uint32_t> light_tree_indices;
     std::vector<gpu::GpuVolumeArt> volume_arts;
     std::vector<std::uint32_t> volume_art_resource_indices;
     std::vector<std::uint32_t> volume_art_temp_resource_indices;

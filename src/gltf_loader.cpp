@@ -105,6 +105,29 @@ Vec3 xform_dir(const Mat4& mat_row_major, const Vec3& d) noexcept {
     };
 }
 
+Mat4 identity_mat4_row_major() noexcept {
+    Mat4 m_row_major{};
+    m_row_major.row_major_values[0] = 1.0F;
+    m_row_major.row_major_values[5] = 1.0F;
+    m_row_major.row_major_values[10] = 1.0F;
+    m_row_major.row_major_values[15] = 1.0F;
+    return m_row_major;
+}
+
+Mat4 mul_mat4_row_major(const Mat4& a_row_major, const Mat4& b_row_major) noexcept {
+    Mat4 out_row_major{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float sum = 0.0F;
+            for (int k = 0; k < 4; ++k) {
+                sum += a_row_major.row_major_values[r * 4 + k] * b_row_major.row_major_values[k * 4 + c];
+            }
+            out_row_major.row_major_values[r * 4 + c] = sum;
+        }
+    }
+    return out_row_major;
+}
+
 Vec3 normalize_or(Vec3 v, Vec3 fallback) noexcept {
     const float len2 = v.x * v.x + v.y * v.y + v.z * v.z;
     if (len2 <= 1.0e-12F) {
@@ -112,6 +135,25 @@ Vec3 normalize_or(Vec3 v, Vec3 fallback) noexcept {
     }
     const float inv = 1.0F / std::sqrt(len2);
     return {v.x * inv, v.y * inv, v.z * inv};
+}
+
+Vec3 xform_normal_cofactor(const Mat4& mat_row_major, const Vec3& n) noexcept {
+    const float* m = mat_row_major.row_major_values;
+    const float c00 = m[5] * m[10] - m[6] * m[9];
+    const float c01 = m[6] * m[8] - m[4] * m[10];
+    const float c02 = m[4] * m[9] - m[5] * m[8];
+    const float c10 = m[2] * m[9] - m[1] * m[10];
+    const float c11 = m[0] * m[10] - m[2] * m[8];
+    const float c12 = m[1] * m[8] - m[0] * m[9];
+    const float c20 = m[1] * m[6] - m[2] * m[5];
+    const float c21 = m[2] * m[4] - m[0] * m[6];
+    const float c22 = m[0] * m[5] - m[1] * m[4];
+    const Vec3 out{
+        c00 * n.x + c01 * n.y + c02 * n.z,
+        c10 * n.x + c11 * n.y + c12 * n.z,
+        c20 * n.x + c21 * n.y + c22 * n.z,
+    };
+    return normalize_or(out, normalize_or(xform_dir(mat_row_major, n), Vec3{0.0F, 1.0F, 0.0F}));
 }
 
 void sample_animation_sampler(
@@ -214,7 +256,10 @@ void sample_animation_sampler(
     }
 }
 
-void apply_first_frame_animation(cgltf_data* data, const GltfLoadOptions& options) {
+void apply_first_frame_animation(
+    cgltf_data* data,
+    const GltfLoadOptions& options,
+    std::unordered_map<const cgltf_node*, std::vector<float>>& animated_morph_weights) {
     if (!options.load_animations_first_frame || data->animations_count == 0) {
         return;
     }
@@ -254,6 +299,20 @@ void apply_first_frame_animation(cgltf_data* data, const GltfLoadOptions& option
             sample_animation_sampler(*ch.sampler, eval_time, node->scale, 3, false);
             node->has_scale = 1;
             node->has_matrix = 0;
+        } else if (ch.target_path == cgltf_animation_path_type_weights) {
+            const std::size_t in_count = ch.sampler->input ? ch.sampler->input->count : 0U;
+            const cgltf_accessor* out_acc = ch.sampler->output;
+            if (in_count > 0U && out_acc != nullptr) {
+                const std::size_t out_floats = out_acc->count * cgltf_num_components(out_acc->type);
+                const std::size_t denom =
+                    in_count * ((ch.sampler->interpolation == cgltf_interpolation_type_cubic_spline) ? 3U : 1U);
+                const std::size_t w_count = (denom > 0U) ? (out_floats / denom) : 0U;
+                if (w_count > 0U) {
+                    std::vector<float> w(w_count, 0.0F);
+                    sample_animation_sampler(*ch.sampler, eval_time, w.data(), w_count, false);
+                    animated_morph_weights[node] = std::move(w);
+                }
+            }
         }
     }
 }
@@ -373,7 +432,8 @@ SceneLoadResult convert_cgltf_to_scene(
     cgltf_data* data,
     const std::filesystem::path& base_dir,
     const GltfLoadOptions& options) {
-    apply_first_frame_animation(data, options);
+    std::unordered_map<const cgltf_node*, std::vector<float>> animated_morph_weights;
+    apply_first_frame_animation(data, options, animated_morph_weights);
 
     SceneData scene{};
     scene.scene_settings.environment = {
@@ -383,8 +443,8 @@ SceneLoadResult convert_cgltf_to_scene(
     };
     scene.scene_settings.denoiser = {.enabled = true, .backend = DenoiserBackend::OptiX};
     scene.scene_settings.integrator = {
-        .bounces = {.max_bounces = 10, .diffuse_bounces = 4, .glossy_bounces = 6, .transmission_bounces = 8},
-        .acceleration = {.enable_ser = true},
+        .bounces = {.max_bounces = 10, .diffuse_bounces = 8, .glossy_bounces = 6, .transmission_bounces = 8},
+        .acceleration = {.enable_ser = true, .enable_path_guiding = true},
     };
 
     // 1. Decode textures (keyed by (cgltf_texture*, color_space))
@@ -606,6 +666,9 @@ SceneLoadResult convert_cgltf_to_scene(
             }
         }
         if (mat.has_clearcoat) {
+            // KHR_materials_clearcoat fixes the coat IOR at 1.5 and uses Fresnel attenuation without OpenPBR coat darkening.
+            sh.coat_ior = 1.5F;
+            sh.coat_darkening = 0.0F;
             const Vec4 cc_f{mat.clearcoat.clearcoat_factor, mat.clearcoat.clearcoat_roughness_factor, 1.0F, 1.0F};
             if (auto tb = make_tex_binding(mat.clearcoat.clearcoat_texture, 0U, cc_f, ColorSpace::Linear)) {
                 sh.coat_weight = *tb;
@@ -663,13 +726,34 @@ SceneLoadResult convert_cgltf_to_scene(
             }
         }
         if (mat.has_iridescence) {
-            sh.thin_film_weight = mat.iridescence.iridescence_factor;
+            const Vec4 ir_f{mat.iridescence.iridescence_factor, 1.0F, 1.0F, 1.0F};
+            if (auto tb = make_tex_binding(mat.iridescence.iridescence_texture, 0U, ir_f, ColorSpace::Linear)) {
+                sh.thin_film_weight = *tb;
+            } else {
+                sh.thin_film_weight = mat.iridescence.iridescence_factor;
+            }
             sh.thin_film_ior = mat.iridescence.iridescence_ior;
-            sh.thin_film_thickness = mat.iridescence.iridescence_thickness_max * 0.001F;
+            const float min_um = std::max(mat.iridescence.iridescence_thickness_min, 0.0F) * 0.001F;
+            const float max_um = std::max(mat.iridescence.iridescence_thickness_max, 0.0F) * 0.001F;
+            const float span_um = std::max(max_um - min_um, 0.0F);
+            if (auto tb = make_tex_binding(
+                    mat.iridescence.iridescence_thickness_texture, 1U,
+                    {span_um, span_um, span_um, 1.0F}, ColorSpace::Linear)) {
+                sh.thin_film_thickness_min = min_um;
+                sh.thin_film_thickness = *tb;
+            } else {
+                sh.thin_film_thickness_min = 0.0F;
+                sh.thin_film_thickness = max_um;
+            }
         }
         if (mat.has_anisotropy) {
             sh.specular_roughness_anisotropy = mat.anisotropy.anisotropy_strength;
-            sh.specular_anisotropy_rotation = mat.anisotropy.anisotropy_rotation;
+            // glTF anisotropyRotation is in radians; OpenPBR adapter expects normalized turns [0, 1).
+            sh.specular_anisotropy_rotation = mat.anisotropy.anisotropy_rotation * (1.0F / 6.28318530718F);
+            if (auto tb = make_tex_binding(
+                    mat.anisotropy.anisotropy_texture, 0U, {1.0F, 1.0F, 1.0F, 1.0F}, ColorSpace::Linear)) {
+                sh.specular_anisotropy_map = *tb;
+            }
         }
         if (mat.has_dispersion) {
             sh.transmission_dispersion_scale = 1.0F;
@@ -678,23 +762,127 @@ SceneLoadResult convert_cgltf_to_scene(
                 : 20.0F;
         }
         if (mat.has_diffuse_transmission) {
-            sh.diffuse_transmission_weight = mat.diffuse_transmission.diffuse_transmission_factor;
-            sh.diffuse_transmission_color = Vec3{
-                mat.diffuse_transmission.diffuse_transmission_color_factor[0],
-                mat.diffuse_transmission.diffuse_transmission_color_factor[1],
-                mat.diffuse_transmission.diffuse_transmission_color_factor[2],
+            const auto& dt = mat.diffuse_transmission;
+            const Vec4 dt_w_f{1.0F, 1.0F, 1.0F, dt.diffuse_transmission_factor};
+            if (auto tb = make_tex_binding(dt.diffuse_transmission_texture, 3U, dt_w_f, ColorSpace::Linear)) {
+                sh.diffuse_transmission_weight = *tb;
+            } else {
+                sh.diffuse_transmission_weight = dt.diffuse_transmission_factor;
+            }
+            const Vec4 dt_c_f{
+                dt.diffuse_transmission_color_factor[0],
+                dt.diffuse_transmission_color_factor[1],
+                dt.diffuse_transmission_color_factor[2],
+                1.0F,
             };
+            if (auto tb = make_tex_binding(dt.diffuse_transmission_color_texture, 0U, dt_c_f, ColorSpace::SRGB)) {
+                sh.diffuse_transmission_color = *tb;
+            } else {
+                sh.diffuse_transmission_color = Vec3{dt_c_f.x, dt_c_f.y, dt_c_f.z};
+            }
         }
 
         profile_by_mat[&mat] = create_profile_from_shader(std::move(sh));
     }
 
     // 3. Meshes -> MeshAsset + MeshSlices
+    struct SkinVertexInfluences {
+        std::uint16_t joints[8]{};
+        float weights[8]{};
+        std::uint8_t count{0U};
+    };
+    struct TangentRange { std::size_t first, count, uv_set, vertex_base, vertex_count; };
+    struct MorphTargetData {
+        std::vector<Vec3> position_deltas;
+        std::vector<Vec3> normal_deltas;
+        std::vector<Vec3> tangent_deltas;
+        std::vector<Vec2> uv0_deltas;
+        std::vector<Vec2> uv1_deltas;
+        std::vector<Vec4> color_deltas;
+    };
     struct BuiltMeshInfo {
         Id mesh_id{};
         std::vector<MeshSlice> slices;
         Vec3 bmin{1e30F, 1e30F, 1e30F};
         Vec3 bmax{-1e30F, -1e30F, -1e30F};
+        MeshAsset base_mesh;
+        bool has_source_normals{false};
+        bool has_skin_weights{false};
+        std::vector<SkinVertexInfluences> skin_influences;
+        std::vector<TangentRange> tangent_ranges;
+        std::vector<MorphTargetData> morph_targets;
+        std::vector<float> default_morph_weights;
+        bool pushed_unskinned{false};
+    };
+    auto apply_morph_targets = [](MeshAsset& ma, const BuiltMeshInfo& info, const std::vector<float>& weights) {
+        const std::size_t vcount = ma.positions.size();
+        const std::size_t tcount = std::min(info.morph_targets.size(), weights.size());
+        bool touched_normals = false;
+        bool touched_tangents = false;
+        for (std::size_t ti = 0; ti < tcount; ++ti) {
+            const float w = weights[ti];
+            if (std::abs(w) <= 1.0e-7F) {
+                continue;
+            }
+            const auto& mt = info.morph_targets[ti];
+            if (mt.position_deltas.size() == vcount) {
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.positions[v].x += w * mt.position_deltas[v].x;
+                    ma.positions[v].y += w * mt.position_deltas[v].y;
+                    ma.positions[v].z += w * mt.position_deltas[v].z;
+                }
+            }
+            if (mt.normal_deltas.size() == vcount && ma.normals.size() == vcount) {
+                touched_normals = true;
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.normals[v].x += w * mt.normal_deltas[v].x;
+                    ma.normals[v].y += w * mt.normal_deltas[v].y;
+                    ma.normals[v].z += w * mt.normal_deltas[v].z;
+                }
+            }
+            if (mt.tangent_deltas.size() == vcount && ma.tangents.size() == vcount) {
+                touched_tangents = true;
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.tangents[v].x += w * mt.tangent_deltas[v].x;
+                    ma.tangents[v].y += w * mt.tangent_deltas[v].y;
+                    ma.tangents[v].z += w * mt.tangent_deltas[v].z;
+                }
+            }
+            if (mt.uv0_deltas.size() == vcount && !ma.uv_sets.empty() && ma.uv_sets[0].size() == vcount) {
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.uv_sets[0][v].x += w * mt.uv0_deltas[v].x;
+                    ma.uv_sets[0][v].y += w * mt.uv0_deltas[v].y;
+                }
+            }
+            if (mt.uv1_deltas.size() == vcount && ma.uv_sets.size() > 1U && ma.uv_sets[1].size() == vcount) {
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.uv_sets[1][v].x += w * mt.uv1_deltas[v].x;
+                    ma.uv_sets[1][v].y += w * mt.uv1_deltas[v].y;
+                }
+            }
+            if (mt.color_deltas.size() == vcount) {
+                if (ma.colors.empty()) {
+                    ma.colors.resize(vcount, Vec4{1.0F, 1.0F, 1.0F, 1.0F});
+                }
+                for (std::size_t v = 0; v < vcount; ++v) {
+                    ma.colors[v].x += w * mt.color_deltas[v].x;
+                    ma.colors[v].y += w * mt.color_deltas[v].y;
+                    ma.colors[v].z += w * mt.color_deltas[v].z;
+                    ma.colors[v].w += w * mt.color_deltas[v].w;
+                }
+            }
+        }
+        if (touched_normals) {
+            for (std::size_t v = 0; v < vcount; ++v) {
+                ma.normals[v] = normalize_or(ma.normals[v], Vec3{0.0F, 1.0F, 0.0F});
+            }
+        }
+        if (touched_tangents) {
+            for (std::size_t v = 0; v < vcount; ++v) {
+                const Vec3 t1 = normalize_or({ma.tangents[v].x, ma.tangents[v].y, ma.tangents[v].z}, Vec3{1.0F, 0.0F, 0.0F});
+                ma.tangents[v] = Vec4{t1.x, t1.y, t1.z, ma.tangents[v].w};
+            }
+        }
     };
     std::unordered_map<const cgltf_mesh*, BuiltMeshInfo> mesh_map;
     Id next_mesh_id = 1;
@@ -703,8 +891,18 @@ SceneLoadResult convert_cgltf_to_scene(
         const cgltf_mesh& cmesh = data->meshes[mi];
         MeshAsset ma{.id = next_mesh_id++};
         BuiltMeshInfo info{.mesh_id = ma.id};
-        struct TangentRange { std::size_t first, count, uv_set, vertex_base, vertex_count; };
-        std::vector<TangentRange> tangent_ranges;
+        std::vector<TangentRange>& tangent_ranges = info.tangent_ranges;
+        cgltf_size max_targets = 0;
+        for (cgltf_size pi = 0; pi < cmesh.primitives_count; ++pi) {
+            if (cmesh.primitives[pi].type == cgltf_primitive_type_triangles) {
+                max_targets = std::max(max_targets, cmesh.primitives[pi].targets_count);
+            }
+        }
+        info.morph_targets.resize(max_targets);
+        info.default_morph_weights.assign(max_targets, 0.0F);
+        for (cgltf_size wi = 0; wi < std::min<cgltf_size>(cmesh.weights_count, max_targets); ++wi) {
+            info.default_morph_weights[wi] = cmesh.weights[wi];
+        }
 
         for (cgltf_size pi = 0; pi < cmesh.primitives_count; ++pi) {
             const cgltf_primitive& prim = cmesh.primitives[pi];
@@ -733,6 +931,7 @@ SceneLoadResult convert_cgltf_to_scene(
             }
 
             if (const cgltf_accessor* norm_acc = cgltf_find_accessor(&prim, cgltf_attribute_type_normal, 0)) {
+                info.has_source_normals = true;
                 cgltf_accessor_unpack_floats(norm_acc, tmp3.data(), tmp3.size());
                 ma.normals.resize(vbase + vcount, Vec3{0.0F, 1.0F, 0.0F});
                 for (std::size_t v = 0; v < vcount; ++v) {
@@ -775,6 +974,27 @@ SceneLoadResult convert_cgltf_to_scene(
                     };
                 }
             }
+            for (cgltf_int set_i = 0; set_i < 2; ++set_i) {
+                const cgltf_accessor* j_acc = cgltf_find_accessor(&prim, cgltf_attribute_type_joints, set_i);
+                const cgltf_accessor* w_acc = cgltf_find_accessor(&prim, cgltf_attribute_type_weights, set_i);
+                if (j_acc != nullptr && w_acc != nullptr && j_acc->count == vcount && w_acc->count == vcount) {
+                    info.has_skin_weights = true;
+                    info.skin_influences.resize(vbase + vcount);
+                    std::vector<float> tmp_w(vcount * 4U);
+                    cgltf_accessor_unpack_floats(w_acc, tmp_w.data(), tmp_w.size());
+                    for (std::size_t v = 0; v < vcount; ++v) {
+                        cgltf_uint j4[4]{0, 0, 0, 0};
+                        cgltf_accessor_read_uint(j_acc, v, j4, 4);
+                        auto& inf = info.skin_influences[vbase + v];
+                        const std::size_t base_k = static_cast<std::size_t>(set_i) * 4U;
+                        for (std::size_t k = 0; k < 4U; ++k) {
+                            inf.joints[base_k + k] = static_cast<std::uint16_t>(j4[k]);
+                            inf.weights[base_k + k] = std::max(0.0F, tmp_w[v * 4U + k]);
+                        }
+                        inf.count = static_cast<std::uint8_t>(std::max<std::size_t>(inf.count, base_k + 4U));
+                    }
+                }
+            }
 
             const std::uint32_t first_tri = static_cast<std::uint32_t>(ma.indices.size() / 3U);
             if (prim.indices != nullptr) {
@@ -809,24 +1029,108 @@ SceneLoadResult convert_cgltf_to_scene(
                 }
                 info.slices.push_back(MeshSlice{.first_triangle = first_tri, .triangle_count = tri_count, .art_profile_id = prof_id});
             }
+
+            for (cgltf_size ti = 0; ti < std::min(prim.targets_count, info.morph_targets.size()); ++ti) {
+                const cgltf_morph_target& tgt = prim.targets[ti];
+                auto& mt = info.morph_targets[ti];
+                for (cgltf_size ai = 0; ai < tgt.attributes_count; ++ai) {
+                    const cgltf_attribute& attr = tgt.attributes[ai];
+                    const cgltf_accessor* acc = attr.data;
+                    if (acc == nullptr || acc->count == 0) {
+                        continue;
+                    }
+                    const std::size_t n_copy = std::min(vcount, static_cast<std::size_t>(acc->count));
+                    if (attr.type == cgltf_attribute_type_position && attr.index == 0) {
+                        mt.position_deltas.resize(vbase + vcount, Vec3{0.0F, 0.0F, 0.0F});
+                        std::vector<float> tmp(acc->count * 3U);
+                        cgltf_accessor_unpack_floats(acc, tmp.data(), tmp.size());
+                        for (std::size_t v = 0; v < n_copy; ++v) {
+                            mt.position_deltas[vbase + v] = Vec3{tmp[v * 3U + 0U], tmp[v * 3U + 1U], tmp[v * 3U + 2U]};
+                        }
+                    } else if (attr.type == cgltf_attribute_type_normal && attr.index == 0) {
+                        mt.normal_deltas.resize(vbase + vcount, Vec3{0.0F, 0.0F, 0.0F});
+                        std::vector<float> tmp(acc->count * 3U);
+                        cgltf_accessor_unpack_floats(acc, tmp.data(), tmp.size());
+                        for (std::size_t v = 0; v < n_copy; ++v) {
+                            mt.normal_deltas[vbase + v] = Vec3{tmp[v * 3U + 0U], tmp[v * 3U + 1U], tmp[v * 3U + 2U]};
+                        }
+                    } else if (attr.type == cgltf_attribute_type_tangent && attr.index == 0) {
+                        mt.tangent_deltas.resize(vbase + vcount, Vec3{0.0F, 0.0F, 0.0F});
+                        std::vector<float> tmp(acc->count * 3U);
+                        cgltf_accessor_unpack_floats(acc, tmp.data(), tmp.size());
+                        for (std::size_t v = 0; v < n_copy; ++v) {
+                            mt.tangent_deltas[vbase + v] = Vec3{tmp[v * 3U + 0U], tmp[v * 3U + 1U], tmp[v * 3U + 2U]};
+                        }
+                    } else if (attr.type == cgltf_attribute_type_texcoord && (attr.index == 0 || attr.index == 1)) {
+                        auto& dst = (attr.index == 0) ? mt.uv0_deltas : mt.uv1_deltas;
+                        dst.resize(vbase + vcount, Vec2{0.0F, 0.0F});
+                        std::vector<float> tmp(acc->count * 2U);
+                        cgltf_accessor_unpack_floats(acc, tmp.data(), tmp.size());
+                        for (std::size_t v = 0; v < n_copy; ++v) {
+                            dst[vbase + v] = Vec2{tmp[v * 2U + 0U], tmp[v * 2U + 1U]};
+                        }
+                    } else if (attr.type == cgltf_attribute_type_color && attr.index == 0) {
+                        mt.color_deltas.resize(vbase + vcount, Vec4{0.0F, 0.0F, 0.0F, 0.0F});
+                        const std::size_t nc = cgltf_num_components(acc->type);
+                        std::vector<float> tmp(acc->count * nc);
+                        cgltf_accessor_unpack_floats(acc, tmp.data(), tmp.size());
+                        for (std::size_t v = 0; v < n_copy; ++v) {
+                            mt.color_deltas[vbase + v] = Vec4{
+                                tmp[v * nc + 0U],
+                                tmp[v * nc + 1U],
+                                tmp[v * nc + 2U],
+                                (nc >= 4U) ? tmp[v * nc + 3U] : 0.0F,
+                            };
+                        }
+                    }
+                }
+            }
         }
 
         if (ma.positions.empty() || ma.indices.empty()) {
             continue;
+        }
+        for (auto& mt : info.morph_targets) {
+            if (!mt.position_deltas.empty()) mt.position_deltas.resize(ma.positions.size(), Vec3{0.0F, 0.0F, 0.0F});
+            if (!mt.normal_deltas.empty()) mt.normal_deltas.resize(ma.positions.size(), Vec3{0.0F, 0.0F, 0.0F});
+            if (!mt.tangent_deltas.empty()) mt.tangent_deltas.resize(ma.positions.size(), Vec3{0.0F, 0.0F, 0.0F});
+            if (!mt.uv0_deltas.empty()) mt.uv0_deltas.resize(ma.positions.size(), Vec2{0.0F, 0.0F});
+            if (!mt.uv1_deltas.empty()) mt.uv1_deltas.resize(ma.positions.size(), Vec2{0.0F, 0.0F});
+            if (!mt.color_deltas.empty()) mt.color_deltas.resize(ma.positions.size(), Vec4{0.0F, 0.0F, 0.0F, 0.0F});
         }
         for (auto& uv_set : ma.uv_sets) {
             if (uv_set.size() < ma.positions.size()) {
                 uv_set.resize(ma.positions.size(), Vec2{0.0F, 0.0F});
             }
         }
-        generate_missing_normals(ma);
+        if (info.has_skin_weights && info.skin_influences.size() < ma.positions.size()) {
+            info.skin_influences.resize(ma.positions.size());
+        }
         if (!ma.colors.empty()) ma.colors.resize(ma.positions.size(), Vec4{1.0F, 1.0F, 1.0F, 1.0F});
         if (!ma.tangents.empty()) ma.tangents.resize(ma.positions.size(), Vec4{1.0F, 0.0F, 0.0F, 1.0F});
-        for (const auto& range : tangent_ranges) {
-            generate_missing_tangents(ma, range.first, range.count, range.uv_set, range.vertex_base, range.vertex_count);
+        info.base_mesh = std::move(ma);
+        mesh_map[&cmesh] = std::move(info);
+    }
+
+    // Precompute world-space joint matrices per glTF skin (Section 3.7.3)
+    std::unordered_map<const cgltf_skin*, std::vector<Mat4>> skin_joint_mats_row_major;
+    for (cgltf_size si = 0; si < data->skins_count; ++si) {
+        const cgltf_skin& cskin = data->skins[si];
+        std::vector<Mat4> joint_mats_row_major(cskin.joints_count, identity_mat4_row_major());
+        for (cgltf_size ji = 0; ji < cskin.joints_count; ++ji) {
+            cgltf_float j_col_major[16]{};
+            cgltf_node_transform_world(cskin.joints[ji], j_col_major);
+            const Mat4 j_world_row_major = transpose_col_major_to_row_major(j_col_major);
+            Mat4 ibm_row_major = identity_mat4_row_major();
+            if (cskin.inverse_bind_matrices != nullptr && ji < cskin.inverse_bind_matrices->count) {
+                cgltf_float ibm_col_major[16]{};
+                if (cgltf_accessor_read_float(cskin.inverse_bind_matrices, ji, ibm_col_major, 16)) {
+                    ibm_row_major = transpose_col_major_to_row_major(ibm_col_major);
+                }
+            }
+            joint_mats_row_major[ji] = mul_mat4_row_major(j_world_row_major, ibm_row_major);
         }
-        mesh_map[&cmesh] = info;
-        scene.resource_pool.meshes.push_back(std::move(ma));
+        skin_joint_mats_row_major[&cskin] = std::move(joint_mats_row_major);
     }
 
     // 4. Traverse nodes -> RenderInstances, Cameras, Lights
@@ -845,7 +1149,141 @@ SceneLoadResult convert_cgltf_to_scene(
 
         if (node->mesh != nullptr) {
             if (const auto it = mesh_map.find(node->mesh); it != mesh_map.end()) {
-                const auto& info = it->second;
+                auto& info = it->second;
+                std::vector<float> morph_weights = info.default_morph_weights;
+                if (node->weights_count > 0 && !morph_weights.empty()) {
+                    const std::size_t n = std::min<std::size_t>(node->weights_count, morph_weights.size());
+                    for (std::size_t wi = 0; wi < n; ++wi) {
+                        morph_weights[wi] = node->weights[wi];
+                    }
+                }
+                if (const auto aw_it = animated_morph_weights.find(node); aw_it != animated_morph_weights.end() && !morph_weights.empty()) {
+                    const std::size_t n = std::min(aw_it->second.size(), morph_weights.size());
+                    for (std::size_t wi = 0; wi < n; ++wi) {
+                        morph_weights[wi] = aw_it->second[wi];
+                    }
+                }
+                bool has_nonzero_morph = false;
+                for (float w : morph_weights) {
+                    if (std::abs(w) > 1.0e-7F) {
+                        has_nonzero_morph = true;
+                        break;
+                    }
+                }
+
+                if (node->skin != nullptr && info.has_skin_weights) {
+                    const auto sit = skin_joint_mats_row_major.find(node->skin);
+                    if (sit != skin_joint_mats_row_major.end() && !sit->second.empty()) {
+                        const auto& jmats_row_major = sit->second;
+                        MeshAsset skinned_ma = info.base_mesh;
+                        skinned_ma.id = next_mesh_id++;
+                        if (has_nonzero_morph) {
+                            apply_morph_targets(skinned_ma, info, morph_weights);
+                        }
+                        Vec3 sbmin{1e30F, 1e30F, 1e30F};
+                        Vec3 sbmax{-1e30F, -1e30F, -1e30F};
+                        const std::size_t vcount = skinned_ma.positions.size();
+                        for (std::size_t v = 0; v < vcount; ++v) {
+                            const auto& inf = info.skin_influences[v];
+                            float wsum = 0.0F;
+                            for (std::uint8_t k = 0; k < inf.count; ++k) {
+                                if (inf.joints[k] < jmats_row_major.size()) {
+                                    wsum += inf.weights[k];
+                                }
+                            }
+                            Mat4 m_skin_row_major = identity_mat4_row_major();
+                            if (wsum > 1.0e-6F) {
+                                m_skin_row_major = Mat4{};
+                                const float inv_w = 1.0F / wsum;
+                                for (std::uint8_t k = 0; k < inf.count; ++k) {
+                                    const float wk = inf.weights[k] * inv_w;
+                                    if (wk <= 0.0F || inf.joints[k] >= jmats_row_major.size()) {
+                                        continue;
+                                    }
+                                    const auto& jm = jmats_row_major[inf.joints[k]];
+                                    for (int elem = 0; elem < 16; ++elem) {
+                                        m_skin_row_major.row_major_values[elem] += wk * jm.row_major_values[elem];
+                                    }
+                                }
+                            }
+                            const Vec3 p = xform_point(m_skin_row_major, skinned_ma.positions[v]);
+                            skinned_ma.positions[v] = p;
+                            sbmin.x = std::min(sbmin.x, p.x); sbmin.y = std::min(sbmin.y, p.y); sbmin.z = std::min(sbmin.z, p.z);
+                            sbmax.x = std::max(sbmax.x, p.x); sbmax.y = std::max(sbmax.y, p.y); sbmax.z = std::max(sbmax.z, p.z);
+                            if (info.has_source_normals && v < skinned_ma.normals.size()) {
+                                skinned_ma.normals[v] = xform_normal_cofactor(m_skin_row_major, skinned_ma.normals[v]);
+                            }
+                            if (v < skinned_ma.tangents.size()) {
+                                const Vec4 t0 = skinned_ma.tangents[v];
+                                const Vec3 t1 = normalize_or(xform_dir(m_skin_row_major, {t0.x, t0.y, t0.z}), Vec3{1.0F, 0.0F, 0.0F});
+                                skinned_ma.tangents[v] = Vec4{t1.x, t1.y, t1.z, t0.w};
+                            }
+                        }
+                        if (!info.has_source_normals) {
+                            generate_missing_normals(skinned_ma);
+                        }
+                        for (const auto& range : info.tangent_ranges) {
+                            generate_missing_tangents(skinned_ma, range.first, range.count, range.uv_set, range.vertex_base, range.vertex_count);
+                        }
+                        const Id skinned_id = skinned_ma.id;
+                        scene.resource_pool.meshes.push_back(std::move(skinned_ma));
+                        // glTF 2.0 Section 3.7.3: world-space joint matrices already include skeleton root transform;
+                        // skinned mesh node transform MUST be ignored.
+                        scene.binding.instances.push_back(RenderInstance{
+                            .id = next_inst_id++,
+                            .target = MeshBinding{.mesh_id = skinned_id, .slices = info.slices},
+                            .transform_row_major = identity_mat4_row_major(),
+                        });
+                        scene_min.x = std::min(scene_min.x, sbmin.x); scene_min.y = std::min(scene_min.y, sbmin.y); scene_min.z = std::min(scene_min.z, sbmin.z);
+                        scene_max.x = std::max(scene_max.x, sbmax.x); scene_max.y = std::max(scene_max.y, sbmax.y); scene_max.z = std::max(scene_max.z, sbmax.z);
+                        has_bounds = true;
+                        continue;
+                    }
+                }
+                if (has_nonzero_morph) {
+                    MeshAsset morphed_ma = info.base_mesh;
+                    morphed_ma.id = next_mesh_id++;
+                    apply_morph_targets(morphed_ma, info, morph_weights);
+                    if (!info.has_source_normals) {
+                        generate_missing_normals(morphed_ma);
+                    }
+                    for (const auto& range : info.tangent_ranges) {
+                        generate_missing_tangents(morphed_ma, range.first, range.count, range.uv_set, range.vertex_base, range.vertex_count);
+                    }
+                    Vec3 mbmin{1e30F, 1e30F, 1e30F};
+                    Vec3 mbmax{-1e30F, -1e30F, -1e30F};
+                    for (const auto& p : morphed_ma.positions) {
+                        mbmin.x = std::min(mbmin.x, p.x); mbmin.y = std::min(mbmin.y, p.y); mbmin.z = std::min(mbmin.z, p.z);
+                        mbmax.x = std::max(mbmax.x, p.x); mbmax.y = std::max(mbmax.y, p.y); mbmax.z = std::max(mbmax.z, p.z);
+                    }
+                    const Id morphed_id = morphed_ma.id;
+                    scene.resource_pool.meshes.push_back(std::move(morphed_ma));
+                    scene.binding.instances.push_back(RenderInstance{
+                        .id = next_inst_id++,
+                        .target = MeshBinding{.mesh_id = morphed_id, .slices = info.slices},
+                        .transform_row_major = world_mat_row_major,
+                    });
+                    const Vec3 corners[2] = {mbmin, mbmax};
+                    for (int ix = 0; ix < 2; ++ix) {
+                        for (int iy = 0; iy < 2; ++iy) {
+                            for (int iz = 0; iz < 2; ++iz) {
+                                const Vec3 wp = xform_point(world_mat_row_major, Vec3{corners[ix].x, corners[iy].y, corners[iz].z});
+                                scene_min.x = std::min(scene_min.x, wp.x); scene_min.y = std::min(scene_min.y, wp.y); scene_min.z = std::min(scene_min.z, wp.z);
+                                scene_max.x = std::max(scene_max.x, wp.x); scene_max.y = std::max(scene_max.y, wp.y); scene_max.z = std::max(scene_max.z, wp.z);
+                                has_bounds = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (!info.pushed_unskinned) {
+                    generate_missing_normals(info.base_mesh);
+                    for (const auto& range : info.tangent_ranges) {
+                        generate_missing_tangents(info.base_mesh, range.first, range.count, range.uv_set, range.vertex_base, range.vertex_count);
+                    }
+                    scene.resource_pool.meshes.push_back(info.base_mesh);
+                    info.pushed_unskinned = true;
+                }
                 scene.binding.instances.push_back(RenderInstance{
                     .id = next_inst_id++,
                     .target = MeshBinding{.mesh_id = info.mesh_id, .slices = info.slices},
@@ -899,10 +1337,12 @@ SceneLoadResult convert_cgltf_to_scene(
                 .id = next_light_id++,
                 .transform_row_major = world_mat_row_major,
                 .color = {cl.color[0], cl.color[1], cl.color[2]},
-                .intensity = cl.intensity,
+                // KHR_lights_punctual uses lux (directional) or candela (point/spot).
+                // Match Blender's SPEC import; Vortex's point/spot inputs are per steradian.
+                .intensity = cl.intensity / 683.0F,
             };
             if (cl.type == cgltf_light_type_directional) {
-                l.shape = DirectionalLight{};
+                l.shape = DirectionalLight{.angular_diameter = 0.0F};
             } else if (cl.type == cgltf_light_type_spot) {
                 const float outer_deg = cl.spot_outer_cone_angle * (180.0F / kPi) * 2.0F;
                 const float inner_deg = cl.spot_inner_cone_angle * (180.0F / kPi) * 2.0F;

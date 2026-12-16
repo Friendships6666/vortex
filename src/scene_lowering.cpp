@@ -74,7 +74,7 @@ Vec3 cross_v(Vec3 a, Vec3 b) {
 
 gpu::GpuCamera lower_camera(const SceneCamera& cam, std::uint32_t width, std::uint32_t height) {
     gpu::GpuCamera out{};
-    out.projection = static_cast<std::uint32_t>(cam.projection);
+    out.projection = static_cast<gpu::GpuCameraProjection>(cam.projection);
     out.aspect = height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 1.0F;
     if (cam.lens.use_physical_fov && cam.lens.focal_length_mm > 1.0e-3F && cam.lens.sensor_width_mm > 1.0e-3F) {
         const float sensor_height_mm = cam.lens.sensor_width_mm / std::max(out.aspect, 1.0e-4F);
@@ -133,7 +133,7 @@ gpu::GpuEnvironment lower_environment(
     const SceneEnvironment& env,
     const std::unordered_map<Id, std::uint32_t>& tex_index_by_id) {
     gpu::GpuEnvironment out{};
-    out.kind = static_cast<std::uint32_t>(env.kind);
+    out.kind = static_cast<gpu::GpuEnvironmentKind>(env.kind);
     out.background_color[0] = env.background_color.x;
     out.background_color[1] = env.background_color.y;
     out.background_color[2] = env.background_color.z;
@@ -196,8 +196,8 @@ gpu::GpuEnvironment lower_environment(
 
 gpu::GpuIntegrator lower_integrator(const SceneIntegrator& integ) {
     gpu::GpuIntegrator out{};
-    out.kind = static_cast<std::uint32_t>(integ.kind);
-    out.sampler = static_cast<std::uint32_t>(integ.sampling.sampler);
+    out.kind = static_cast<gpu::GpuIntegratorKind>(integ.kind);
+    out.sampler = static_cast<gpu::GpuSamplerKind>(integ.sampling.sampler);
     out.max_bounces = integ.bounces.max_bounces > 0 ? integ.bounces.max_bounces : 1U;
     out.diffuse_bounces = integ.bounces.diffuse_bounces;
     out.glossy_bounces = integ.bounces.glossy_bounces;
@@ -213,6 +213,7 @@ gpu::GpuIntegrator lower_integrator(const SceneIntegrator& integ) {
     out.sample_jitter = std::clamp(integ.clamping.sample_jitter, 0.0F, 1.0F);
     out.enable_ser = integ.acceleration.enable_ser ? 1U : 0U;
     out.enable_nrc = integ.acceleration.enable_nrc ? 1U : 0U;
+    out.enable_path_guiding = integ.acceleration.enable_path_guiding ? 1U : 0U;
     out.enable_mega_geometry = integ.acceleration.enable_mega_geometry ? 1U : 0U;
     out.volume_step_rate = std::max(integ.volume.step_rate, 0.1F);
     out.volume_max_steps = std::max(integ.volume.max_steps, 1U);
@@ -473,7 +474,7 @@ gpu::GpuLight lower_light(
             out.angular_diameter_rad = std::clamp(shape.angular_diameter, 0.0F, 45.0F) * (kPi / 180.0F);
         } else if constexpr (std::is_same_v<T, AreaLight>) {
             out.kind = gpu::GpuLightKind::Area;
-            out.area_shape = static_cast<std::uint32_t>(shape.shape);
+            out.area_shape = static_cast<gpu::GpuAreaLightShape>(shape.shape);
             out.size_xy[0] = std::max(shape.size_xy.x, 1.0e-3F);
             out.size_xy[1] = std::max(shape.size_xy.y, 1.0e-3F);
             out.spread_angle_rad = std::clamp(shape.spread_angle, 1.0F, 180.0F) * (kPi / 180.0F);
@@ -513,7 +514,8 @@ gpu::GpuLight lower_light(
         effective_intensity = std::pow(2.0F, std::clamp(light.intensity, -12.0F, 16.0F));
         break;
     }
-    if (light.normalize_by_area && area > 1.0e-5F && light.unit != LightUnit::Nit) {
+    if (light.normalize_by_area && area > 1.0e-5F && light.unit != LightUnit::Nit &&
+        out.kind == gpu::GpuLightKind::Area) {
         effective_intensity /= area;
     }
     out.intensity = std::max(effective_intensity, 0.0F);
@@ -636,6 +638,7 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
                     .transmission_dispersion_abbe_number = resolve_param_value(s.transmission_dispersion_abbe_number, 20.0F),
                     .thin_film_weight = resolve_param_value(s.thin_film_weight, 0.0F),
                     .thin_film_thickness = resolve_param_value(s.thin_film_thickness, 0.5F),
+                    .thin_film_thickness_min = std::max(s.thin_film_thickness_min, 0.0F),
                     .thin_film_ior = resolve_param_value(s.thin_film_ior, 1.4F),
                     .emission_luminance = resolve_param_value(s.emission_luminance, 0.0F),
                     .emission_color = {emit_c.x, emit_c.y, emit_c.z},
@@ -671,6 +674,7 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
                     .occlusion_map_tex = lower_texture_binding(s.occlusion_map, tex_index_by_id),
                     .diffuse_transmission_weight_tex = lower_art_param_tex(s.diffuse_transmission_weight, tex_index_by_id),
                     .diffuse_transmission_color_tex = lower_art_param_tex(s.diffuse_transmission_color, tex_index_by_id),
+                    .specular_anisotropy_tex = lower_texture_binding(s.specular_anisotropy_map, tex_index_by_id),
                 });
                 out.shader_headers.push_back(gpu::GpuShaderHeader{
                     .kind = gpu::GpuShaderKind::OpenPbr,
@@ -767,7 +771,7 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
     vol_art_index_by_id.reserve(scene.art_pool.volumes.size());
     for (const auto& va : scene.art_pool.volumes) {
         gpu::GpuVolumeArt gva{};
-        gva.kind = static_cast<std::uint32_t>(va.kind);
+        gva.kind = static_cast<gpu::GpuVolumeKind>(va.kind);
         gva.scatter_color[0] = va.scatter_color.x;
         gva.scatter_color[1] = va.scatter_color.y;
         gva.scatter_color[2] = va.scatter_color.z;
@@ -915,6 +919,451 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
     out.lights.reserve(scene.light_pool.lights.size());
     for (const auto& light : scene.light_pool.lights) {
         out.lights.push_back(lower_light(light, tex_index_by_id));
+    }
+
+    // Collect emissive mesh triangles first so both analytic lights and emissive meshes
+    // share the unified SAOH Light BVH (with emissive_cdf retained as 1-emitter fallback).
+    {
+        struct SurfaceEmissionInfo {
+            float r{0.0F};
+            float g{0.0F};
+            float b{0.0F};
+            std::uint32_t double_sided{0U};
+            bool valid{false};
+        };
+        auto extract_surface_emission = [&](const std::uint32_t hdr_idx) -> SurfaceEmissionInfo {
+            SurfaceEmissionInfo res{};
+            if (hdr_idx >= out.shader_headers.size()) {
+                return res;
+            }
+            const auto& hdr = out.shader_headers[hdr_idx];
+            if (hdr.kind == gpu::GpuShaderKind::OpenPbr && hdr.parameter_offset < out.openpbr_shaders.size()) {
+                const auto& sh = out.openpbr_shaders[hdr.parameter_offset];
+                if (sh.emission_luminance > 0.0F && sh.emission_color_tex.texture_index == 0xFFFFFFFFU) {
+                    res = {
+                        sh.emission_color[0] * sh.emission_luminance,
+                        sh.emission_color[1] * sh.emission_luminance,
+                        sh.emission_color[2] * sh.emission_luminance,
+                        sh.double_sided,
+                        true,
+                    };
+                }
+            } else if (hdr.kind == gpu::GpuShaderKind::Anime && hdr.parameter_offset < out.anime_shaders.size()) {
+                const auto& sh = out.anime_shaders[hdr.parameter_offset];
+                if (sh.emission_intensity > 0.0F && sh.emission_color_tex.texture_index == 0xFFFFFFFFU) {
+                    res = {
+                        sh.emission_color[0] * sh.emission_intensity,
+                        sh.emission_color[1] * sh.emission_intensity,
+                        sh.emission_color[2] * sh.emission_intensity,
+                        sh.double_sided,
+                        true,
+                    };
+                }
+            }
+            return res;
+        };
+
+        std::vector<double> powers;
+        double total_power = 0.0;
+        for (const auto& ginst : out.instances) {
+            if (ginst.mesh_index >= out.meshes.size()) {
+                continue;
+            }
+            const auto& mesh = out.meshes[ginst.mesh_index];
+            const float* m = ginst.transform_row_major;
+            auto xform_pt = [m](const Vec3& p) -> Vec3 {
+                return Vec3{
+                    m[0] * p.x + m[1] * p.y + m[2]  * p.z + m[3],
+                    m[4] * p.x + m[5] * p.y + m[6]  * p.z + m[7],
+                    m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+                };
+            };
+            for (std::uint32_t si = 0; si < ginst.slice_count; ++si) {
+                const auto& sl = out.slices[ginst.slice_offset + si];
+                if (sl.art_profile_idx >= out.art_profiles.size()) {
+                    continue;
+                }
+                const SurfaceEmissionInfo em = extract_surface_emission(out.art_profiles[sl.art_profile_idx].surface_header_idx);
+                if (!em.valid) {
+                    continue;
+                }
+                const float elum = 0.2126F * em.r + 0.7152F * em.g + 0.0722F * em.b;
+                if (elum <= 1.0e-6F) {
+                    continue;
+                }
+                for (std::uint32_t t = 0; t < sl.triangle_count; ++t) {
+                    const std::uint32_t tri_idx = sl.first_triangle + t;
+                    if (static_cast<std::size_t>(tri_idx) * 3U + 2U >= mesh.indices.size()) {
+                        break;
+                    }
+                    const Vec3 p0 = xform_pt(mesh.positions[mesh.indices[tri_idx * 3U + 0U]]);
+                    const Vec3 p1 = xform_pt(mesh.positions[mesh.indices[tri_idx * 3U + 1U]]);
+                    const Vec3 p2 = xform_pt(mesh.positions[mesh.indices[tri_idx * 3U + 2U]]);
+                    const Vec3 e1{p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+                    const Vec3 e2{p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+                    const Vec3 cr{
+                        e1.y * e2.z - e1.z * e2.y,
+                        e1.z * e2.x - e1.x * e2.z,
+                        e1.x * e2.y - e1.y * e2.x,
+                    };
+                    const float cr_len = std::sqrt(cr.x * cr.x + cr.y * cr.y + cr.z * cr.z);
+                    const float area = 0.5F * cr_len;
+                    if (area <= 1.0e-10F) {
+                        continue;
+                    }
+                    const float inv_len = 1.0F / cr_len;
+                    const double pwr = static_cast<double>(area) * static_cast<double>(elum) *
+                                       (em.double_sided != 0U ? 2.0 : 1.0);
+                    out.emissive_tris.push_back(gpu::GpuEmissiveTri{
+                        .v0 = {p0.x, p0.y, p0.z},
+                        .v1 = {p1.x, p1.y, p1.z},
+                        .v2 = {p2.x, p2.y, p2.z},
+                        .normal = {cr.x * inv_len, cr.y * inv_len, cr.z * inv_len},
+                        .area = area,
+                        .radiance = {em.r, em.g, em.b},
+                        .pdf_discrete = 0.0F,
+                        .double_sided = em.double_sided,
+                    });
+                    powers.push_back(pwr);
+                    total_power += pwr;
+                }
+            }
+        }
+        if (total_power > 0.0 && !out.emissive_tris.empty()) {
+            out.emissive_total_power = static_cast<float>(total_power);
+            out.emissive_cdf.resize(out.emissive_tris.size() + 1U, 0.0F);
+            double accum = 0.0;
+            for (std::size_t i = 0; i < out.emissive_tris.size(); ++i) {
+                out.emissive_tris[i].pdf_discrete = static_cast<float>(powers[i] / total_power);
+                accum += powers[i];
+                out.emissive_cdf[i + 1U] = static_cast<float>(accum / total_power);
+            }
+            out.emissive_cdf.back() = 1.0F;
+        } else {
+            out.emissive_tris.clear();
+        }
+    }
+
+    // Build Unified Spatial + Orientation Light BVH (Conty & Kulla 2018) over analytic lights AND emissive triangles
+    const std::size_t total_emitters = out.lights.size() + out.emissive_tris.size();
+    if (total_emitters > 1U && (scene.scene_settings.integrator.acceleration.enable_light_tree || total_emitters > 4U)) {
+        struct LightBbox {
+            float bmin[3];
+            float bmax[3];
+            float center[3];
+            float axis[3];
+            float theta_o;
+            float theta_e;
+            float energy;
+        };
+        auto merge_cones = [](
+            const float a_axis[3], const float a_to, const float a_te,
+            const float b_axis[3], const float b_to, const float b_te,
+            float out_axis[3], float& out_to, float& out_te) {
+            constexpr float kPi = 3.14159265F;
+            if (a_te >= kPi - 1.0e-4F || b_te >= kPi - 1.0e-4F) {
+                out_axis[0] = 0.0F; out_axis[1] = 0.0F; out_axis[2] = 1.0F;
+                out_to = kPi;
+                out_te = kPi;
+                return;
+            }
+            const float dot_ab = std::clamp(
+                a_axis[0] * b_axis[0] + a_axis[1] * b_axis[1] + a_axis[2] * b_axis[2], -1.0F, 1.0F);
+            const float theta_d = std::acos(dot_ab);
+            const float theta_o_a = std::max(a_to, b_to);
+            const float theta_o_b = std::min(a_to, b_to);
+            if (std::min(theta_d + theta_o_b, kPi) <= theta_o_a) {
+                const bool a_dom = (a_to >= b_to);
+                const float* src = a_dom ? a_axis : b_axis;
+                out_axis[0] = src[0]; out_axis[1] = src[1]; out_axis[2] = src[2];
+                out_to = theta_o_a;
+            } else {
+                out_to = std::min(0.5F * (a_to + b_to + theta_d), kPi);
+                const float theta_r = std::max(out_to - a_to, 0.0F);
+                const float sin_d = std::sin(theta_d);
+                if (sin_d > 1.0e-4F) {
+                    const float t = std::sin(theta_r) / sin_d;
+                    const float s = std::sin(std::max(theta_d - theta_r, 0.0F)) / sin_d;
+                    float ax[3] = {
+                        s * a_axis[0] + t * b_axis[0],
+                        s * a_axis[1] + t * b_axis[1],
+                        s * a_axis[2] + t * b_axis[2],
+                    };
+                    const float len = std::sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]);
+                    if (len > 1.0e-5F) {
+                        out_axis[0] = ax[0] / len; out_axis[1] = ax[1] / len; out_axis[2] = ax[2] / len;
+                    } else {
+                        out_axis[0] = a_axis[0]; out_axis[1] = a_axis[1]; out_axis[2] = a_axis[2];
+                    }
+                } else {
+                    out_axis[0] = a_axis[0]; out_axis[1] = a_axis[1]; out_axis[2] = a_axis[2];
+                }
+            }
+            out_te = std::max(a_te, b_te);
+        };
+
+        constexpr std::uint32_t kEmissiveTriBit = 0x80000000U;
+        const std::size_t num_analytic = out.lights.size();
+        const std::size_t num_em_tris = out.emissive_tris.size();
+        std::vector<LightBbox> lboxes(total_emitters);
+        out.light_tree_indices.resize(total_emitters);
+        constexpr float kPi = 3.14159265F;
+        for (std::size_t i = 0; i < num_analytic; ++i) {
+            out.light_tree_indices[i] = static_cast<std::uint32_t>(i);
+            const auto& L = out.lights[i];
+            const float lum = std::max(0.2126F * L.color[0] + 0.7152F * L.color[1] + 0.0722F * L.color[2], 1.0e-4F);
+            const float e = std::max(L.intensity * lum, 1.0e-4F);
+            float ext = std::max({L.radius, L.size_xy[0], L.size_xy[1], 0.05F});
+            float theta_o = 0.0F;
+            float theta_e = kPi; // isotropic by default
+            float ax[3] = {L.direction[0], L.direction[1], L.direction[2]};
+            if (L.kind == gpu::GpuLightKind::Directional) {
+                ext = 1.0e4F;
+                theta_e = 0.5F * L.angular_diameter_rad;
+            } else if (L.kind == gpu::GpuLightKind::Spot) {
+                theta_e = 0.5F * L.outer_angle * (kPi / 180.0F);
+            } else if (L.kind == gpu::GpuLightKind::Area &&
+                       L.area_shape != gpu::GpuAreaLightShape::Sphere) {
+                theta_e = 0.5F * kPi;
+            } else if (L.kind == gpu::GpuLightKind::Laser) {
+                theta_e = 0.5F * L.divergence_rad;
+            }
+            lboxes[i] = LightBbox{
+                .bmin = {L.position[0] - ext, L.position[1] - ext, L.position[2] - ext},
+                .bmax = {L.position[0] + ext, L.position[1] + ext, L.position[2] + ext},
+                .center = {L.position[0], L.position[1], L.position[2]},
+                .axis = {ax[0], ax[1], ax[2]},
+                .theta_o = theta_o,
+                .theta_e = theta_e,
+                .energy = e,
+            };
+        }
+        for (std::size_t ti = 0; ti < num_em_tris; ++ti) {
+            const std::size_t slot = num_analytic + ti;
+            out.light_tree_indices[slot] = kEmissiveTriBit | static_cast<std::uint32_t>(ti);
+            const auto& T = out.emissive_tris[ti];
+            const float lum = std::max(0.2126F * T.radiance[0] + 0.7152F * T.radiance[1] + 0.0722F * T.radiance[2], 1.0e-4F);
+            const float e = std::max(T.area * lum * (T.double_sided != 0U ? 2.0F : 1.0F), 1.0e-6F);
+            lboxes[slot] = LightBbox{
+                .bmin = {std::min({T.v0[0], T.v1[0], T.v2[0]}), std::min({T.v0[1], T.v1[1], T.v2[1]}), std::min({T.v0[2], T.v1[2], T.v2[2]})},
+                .bmax = {std::max({T.v0[0], T.v1[0], T.v2[0]}), std::max({T.v0[1], T.v1[1], T.v2[1]}), std::max({T.v0[2], T.v1[2], T.v2[2]})},
+                .center = {(T.v0[0] + T.v1[0] + T.v2[0]) / 3.0F, (T.v0[1] + T.v1[1] + T.v2[1]) / 3.0F, (T.v0[2] + T.v1[2] + T.v2[2]) / 3.0F},
+                .axis = {T.normal[0], T.normal[1], T.normal[2]},
+                .theta_o = 0.0F,
+                .theta_e = (T.double_sided != 0U) ? kPi : (0.5F * kPi),
+                .energy = e,
+            };
+        }
+        auto lbox_of = [&](const std::uint32_t encoded) -> const LightBbox& {
+            return ((encoded & kEmissiveTriBit) != 0U)
+                ? lboxes[num_analytic + (encoded & ~kEmissiveTriBit)]
+                : lboxes[encoded];
+        };
+
+        auto build_node = [&](auto& self, const std::uint32_t first, const std::uint32_t count) -> std::uint32_t {
+            const auto node_idx = static_cast<std::uint32_t>(out.light_tree_nodes.size());
+            out.light_tree_nodes.push_back({});
+            float bmin[3]{1.0e30F, 1.0e30F, 1.0e30F};
+            float bmax[3]{-1.0e30F, -1.0e30F, -1.0e30F};
+            float total_e = 0.0F;
+            const auto& lb0 = lbox_of(out.light_tree_indices[first]);
+            float c_axis[3]{lb0.axis[0], lb0.axis[1], lb0.axis[2]};
+            float c_to = lb0.theta_o;
+            float c_te = lb0.theta_e;
+            for (std::uint32_t k = 0; k < count; ++k) {
+                const auto& lb = lbox_of(out.light_tree_indices[first + k]);
+                for (int a = 0; a < 3; ++a) {
+                    bmin[a] = std::min(bmin[a], lb.bmin[a]);
+                    bmax[a] = std::max(bmax[a], lb.bmax[a]);
+                }
+                if (k > 0U) {
+                    float m_ax[3]{};
+                    float m_to = 0.0F, m_te = 0.0F;
+                    merge_cones(c_axis, c_to, c_te, lb.axis, lb.theta_o, lb.theta_e, m_ax, m_to, m_te);
+                    c_axis[0] = m_ax[0]; c_axis[1] = m_ax[1]; c_axis[2] = m_ax[2];
+                    c_to = m_to; c_te = m_te;
+                }
+                total_e += lb.energy;
+            }
+            if (count <= 2U) {
+                out.light_tree_nodes[node_idx] = gpu::GpuLightTreeNode{
+                    .bbox_min = {bmin[0], bmin[1], bmin[2]},
+                    .energy = total_e,
+                    .bbox_max = {bmax[0], bmax[1], bmax[2]},
+                    .cos_theta_o = std::cos(c_to),
+                    .axis = {c_axis[0], c_axis[1], c_axis[2]},
+                    .cos_theta_e = std::cos(c_te),
+                    .left_or_first = first,
+                    .right_or_count = count,
+                    .is_leaf = 1U,
+                };
+                return node_idx;
+            }
+            const float dx = bmax[0] - bmin[0];
+            const float dy = bmax[1] - bmin[1];
+            const float dz = bmax[2] - bmin[2];
+            const float extents[3] = {dx, dy, dz};
+            const float max_ext = std::max({dx, dy, dz, 1.0e-5F});
+
+            // Conty & Kulla (2018) SAOH (Surface Area Orientation Heuristic) 8-bin sweep across all 3 axes
+            constexpr int kBins = 8;
+            int best_axis = (dy > dx && dy >= dz) ? 1 : ((dz > dx && dz > dy) ? 2 : 0);
+            int best_split_bin = kBins / 2;
+            float best_cost = std::numeric_limits<float>::max();
+
+            auto omega_measure = [&](const float to, const float te) -> float {
+                const float tw = std::min(to + te, kPi);
+                return 2.0F * kPi * (1.0F - std::cos(to)) +
+                       0.5F * kPi * (2.0F * tw * std::sin(to) - std::cos(to - 2.0F * tw) - 2.0F * to * std::sin(to) + std::cos(to));
+            };
+
+            for (int ax_i = 0; ax_i < 3; ++ax_i) {
+                if (extents[ax_i] <= 1.0e-5F) {
+                    continue;
+                }
+                struct Bin {
+                    float bmin[3]{1.0e30F, 1.0e30F, 1.0e30F};
+                    float bmax[3]{-1.0e30F, -1.0e30F, -1.0e30F};
+                    float axis[3]{0.0F, 0.0F, 1.0F};
+                    float to{0.0F};
+                    float te{0.0F};
+                    float energy{0.0F};
+                    std::uint32_t cnt{0U};
+                } bins[kBins];
+
+                const float inv_ext = static_cast<float>(kBins) / extents[ax_i];
+                for (std::uint32_t k = 0; k < count; ++k) {
+                    const auto& lb = lbox_of(out.light_tree_indices[first + k]);
+                    const int bi = std::clamp(static_cast<int>((lb.center[ax_i] - bmin[ax_i]) * inv_ext), 0, kBins - 1);
+                    auto& B = bins[bi];
+                    for (int a = 0; a < 3; ++a) {
+                        B.bmin[a] = std::min(B.bmin[a], lb.bmin[a]);
+                        B.bmax[a] = std::max(B.bmax[a], lb.bmax[a]);
+                    }
+                    if (B.cnt == 0U) {
+                        B.axis[0] = lb.axis[0]; B.axis[1] = lb.axis[1]; B.axis[2] = lb.axis[2];
+                        B.to = lb.theta_o; B.te = lb.theta_e;
+                    } else {
+                        float m_ax[3]{}, m_to = 0.0F, m_te = 0.0F;
+                        merge_cones(B.axis, B.to, B.te, lb.axis, lb.theta_o, lb.theta_e, m_ax, m_to, m_te);
+                        B.axis[0] = m_ax[0]; B.axis[1] = m_ax[1]; B.axis[2] = m_ax[2];
+                        B.to = m_to; B.te = m_te;
+                    }
+                    B.energy += lb.energy;
+                    ++B.cnt;
+                }
+
+                const float kr = max_ext / std::max(extents[ax_i], 1.0e-5F);
+                for (int split = 1; split < kBins; ++split) {
+                    Bin L{}, R{};
+                    for (int i = 0; i < split; ++i) {
+                        if (bins[i].cnt == 0U) continue;
+                        for (int a = 0; a < 3; ++a) {
+                            L.bmin[a] = std::min(L.bmin[a], bins[i].bmin[a]);
+                            L.bmax[a] = std::max(L.bmax[a], bins[i].bmax[a]);
+                        }
+                        if (L.cnt == 0U) {
+                            L.axis[0] = bins[i].axis[0]; L.axis[1] = bins[i].axis[1]; L.axis[2] = bins[i].axis[2];
+                            L.to = bins[i].to; L.te = bins[i].te;
+                        } else {
+                            float m_ax[3]{}, m_to = 0.0F, m_te = 0.0F;
+                            merge_cones(L.axis, L.to, L.te, bins[i].axis, bins[i].to, bins[i].te, m_ax, m_to, m_te);
+                            L.axis[0] = m_ax[0]; L.axis[1] = m_ax[1]; L.axis[2] = m_ax[2];
+                            L.to = m_to; L.te = m_te;
+                        }
+                        L.energy += bins[i].energy;
+                        L.cnt += bins[i].cnt;
+                    }
+                    for (int i = split; i < kBins; ++i) {
+                        if (bins[i].cnt == 0U) continue;
+                        for (int a = 0; a < 3; ++a) {
+                            R.bmin[a] = std::min(R.bmin[a], bins[i].bmin[a]);
+                            R.bmax[a] = std::max(R.bmax[a], bins[i].bmax[a]);
+                        }
+                        if (R.cnt == 0U) {
+                            R.axis[0] = bins[i].axis[0]; R.axis[1] = bins[i].axis[1]; R.axis[2] = bins[i].axis[2];
+                            R.to = bins[i].to; R.te = bins[i].te;
+                        } else {
+                            float m_ax[3]{}, m_to = 0.0F, m_te = 0.0F;
+                            merge_cones(R.axis, R.to, R.te, bins[i].axis, bins[i].to, bins[i].te, m_ax, m_to, m_te);
+                            R.axis[0] = m_ax[0]; R.axis[1] = m_ax[1]; R.axis[2] = m_ax[2];
+                            R.to = m_to; R.te = m_te;
+                        }
+                        R.energy += bins[i].energy;
+                        R.cnt += bins[i].cnt;
+                    }
+                    if (L.cnt == 0U || R.cnt == 0U) continue;
+                    auto box_sa = [](const float mn[3], const float mx[3]) -> float {
+                        const float x = std::max(mx[0] - mn[0], 0.0F);
+                        const float y = std::max(mx[1] - mn[1], 0.0F);
+                        const float z = std::max(mx[2] - mn[2], 0.0F);
+                        return 2.0F * (x * y + y * z + z * x);
+                    };
+                    const float cost = kr * (L.energy * box_sa(L.bmin, L.bmax) * omega_measure(L.to, L.te) +
+                                             R.energy * box_sa(R.bmin, R.bmax) * omega_measure(R.to, R.te));
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_axis = ax_i;
+                        best_split_bin = split;
+                    }
+                }
+            }
+
+            std::uint32_t mid = count / 2U;
+            if (best_cost < std::numeric_limits<float>::max()) {
+                const float split_pos = bmin[best_axis] +
+                    (static_cast<float>(best_split_bin) / static_cast<float>(kBins)) * extents[best_axis];
+                const auto mid_it = std::partition(
+                    out.light_tree_indices.begin() + first,
+                    out.light_tree_indices.begin() + first + count,
+                    [&](const std::uint32_t idx) {
+                        return lbox_of(idx).center[best_axis] < split_pos;
+                    });
+                const auto part_mid = static_cast<std::uint32_t>(mid_it - (out.light_tree_indices.begin() + first));
+                if (part_mid > 0U && part_mid < count) {
+                    mid = part_mid;
+                } else {
+                    std::nth_element(
+                        out.light_tree_indices.begin() + first,
+                        out.light_tree_indices.begin() + first + mid,
+                        out.light_tree_indices.begin() + first + count,
+                        [&](const std::uint32_t a, const std::uint32_t b) {
+                            return lbox_of(a).center[best_axis] < lbox_of(b).center[best_axis];
+                        });
+                }
+            } else {
+                std::nth_element(
+                    out.light_tree_indices.begin() + first,
+                    out.light_tree_indices.begin() + first + mid,
+                    out.light_tree_indices.begin() + first + count,
+                    [&](const std::uint32_t a, const std::uint32_t b) {
+                        return lbox_of(a).center[best_axis] < lbox_of(b).center[best_axis];
+                    });
+            }
+            const std::uint32_t left = self(self, first, mid);
+            const std::uint32_t right = self(self, first + mid, count - mid);
+            float p_ax[3]{};
+            float p_to = 0.0F, p_te = 0.0F;
+            const auto& ln = out.light_tree_nodes[left];
+            const auto& rn = out.light_tree_nodes[right];
+            merge_cones(
+                ln.axis, std::acos(std::clamp(ln.cos_theta_o, -1.0F, 1.0F)), std::acos(std::clamp(ln.cos_theta_e, -1.0F, 1.0F)),
+                rn.axis, std::acos(std::clamp(rn.cos_theta_o, -1.0F, 1.0F)), std::acos(std::clamp(rn.cos_theta_e, -1.0F, 1.0F)),
+                p_ax, p_to, p_te);
+            out.light_tree_nodes[node_idx] = gpu::GpuLightTreeNode{
+                .bbox_min = {bmin[0], bmin[1], bmin[2]},
+                .energy = total_e,
+                .bbox_max = {bmax[0], bmax[1], bmax[2]},
+                .cos_theta_o = std::cos(p_to),
+                .axis = {p_ax[0], p_ax[1], p_ax[2]},
+                .cos_theta_e = std::cos(p_te),
+                .left_or_first = left,
+                .right_or_count = right,
+                .is_leaf = 0U,
+            };
+            return node_idx;
+        };
+        build_node(build_node, 0U, static_cast<std::uint32_t>(total_emitters));
     }
 
     out.camera = lower_camera(scene.scene_settings.camera, width, height);

@@ -110,7 +110,8 @@ def write_vortex_display_png(exr_path, png_path):
 
 
 def render_glb(name, path, out_path, add_fill_light, controlled=False, material_probe=None,
-               shared_sky=False, direct=False, first_surface=False):
+               shared_sky=False, direct=False, first_surface=False, asset_camera=False, world_color=0.5,
+               samples=None, optix_denoise=False, max_bounces=6, width=960, height=540):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     setup_cycles_device(require_gpu=controlled)
 
@@ -120,17 +121,25 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     if material_probe is not None:
         material_probe()
 
-    scene.render.resolution_x = 960
-    scene.render.resolution_y = 540
+    scene.render.resolution_x = width
+    scene.render.resolution_y = height
     scene.render.resolution_percentage = 100
-    scene.cycles.samples = 512 if shared_sky else 64 if controlled else 32
-    scene.cycles.max_bounces = 0 if first_surface else 6
-    scene.cycles.use_denoising = not controlled
+    scene.cycles.samples = samples if samples is not None else (512 if shared_sky else 64 if controlled else 32)
+    scene.cycles.max_bounces = 0 if first_surface else max_bounces
+    scene.cycles.use_denoising = optix_denoise or not controlled
+    if optix_denoise:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        if scene.cycles.device != "GPU" or prefs.compute_device_type != "OPTIX":
+            raise RuntimeError("The denoised comparison requires Cycles OptiX GPU rendering")
+        scene.cycles.denoiser = "OPTIX"
+        scene.cycles.denoising_use_gpu = True
+        scene.cycles.denoising_input_passes = "RGB_ALBEDO_NORMAL"
+        print("[Blender] OptiX denoiser, albedo + normal guides", flush=True)
     if controlled:
         scene.cycles.use_adaptive_sampling = False
-        scene.cycles.diffuse_bounces = 6
-        scene.cycles.glossy_bounces = 6
-        scene.cycles.transmission_bounces = 6
+        scene.cycles.diffuse_bounces = max_bounces
+        scene.cycles.glossy_bounces = max_bounces
+        scene.cycles.transmission_bounces = max_bounces
     scene.view_settings.view_transform = "AgX"
 
     # Physical sky matching Vortex PhysicalSky
@@ -143,7 +152,7 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     out = nt.nodes.new("ShaderNodeOutputWorld")
     if controlled:
         bg.inputs["Strength"].default_value = 1.0
-        bg.inputs["Color"].default_value = (0.5, 0.5, 0.5, 1.0)
+        bg.inputs["Color"].default_value = (world_color, world_color, world_color, 1.0)
         if shared_sky:
             sky = nt.nodes.new("ShaderNodeTexEnvironment")
             sky.image = bpy.data.images.load(os.path.abspath("output/cycles_sky_vortex_uv.exr"))
@@ -172,6 +181,8 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     cam_data.angle = math.radians(40.0 * (960.0 / 540.0))
     cam_data.sensor_fit = "VERTICAL"
     cam_data.angle_y = math.radians(40.0) if hasattr(cam_data, "angle_y") else cam_data.angle
+    cam_data.clip_start = max(1e-4, radius * 1e-3)
+    cam_data.clip_end = max(1000.0, radius * 100.0)
     if controlled:
         # Vortex uses a vertical 40° FOV; Y-up glTF -> Blender (x, -z, y).
         cam_data.lens = cam_data.sensor_height / (2.0 * math.tan(math.radians(20.0)))
@@ -180,7 +191,16 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
     cam_obj.location = cam_pos
     direction = (center - cam_pos).normalized()
     cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
-    scene.camera = cam_obj
+    if asset_camera:
+        scene.cycles.sample_clamp_direct = 0.0
+        scene.cycles.sample_clamp_indirect = 0.0
+        imported = [obj for obj in scene.objects if obj.type == "CAMERA" and obj != cam_obj]
+        if len(imported) != 1:
+            raise RuntimeError("Expected a single imported camera")
+        scene.camera = imported[0]
+        bpy.data.objects.remove(cam_obj, do_unlink=True)
+    else:
+        scene.camera = cam_obj
 
     if direct:
         scene.cycles.samples = 128
@@ -221,7 +241,60 @@ def render_glb(name, path, out_path, add_fill_light, controlled=False, material_
 
 if __name__ == "__main__":
     os.makedirs("output", exist_ok=True)
-    if os.environ.get("VORTEX_SOFA_COMPARE") == "1":
+    if os.environ.get("VORTEX_CLASSROOM_SHARED_SKY") == "1":
+        render_glb("Classroom", "assets/gltf/classroom/classroom_extended.gltf",
+                   "output/blender_Classroom_shared_sky.png", False, controlled=True,
+                   asset_camera=True, shared_sky=True, samples=256, optix_denoise=True, max_bounces=8)
+    elif os.environ.get("VORTEX_BATHROOM_COMPARE") == "1":
+        mode = os.environ.get("VORTEX_BATHROOM_LIGHT", "")
+        if mode not in ("", "emission_only", "world_only", "emission_high", "emission_high_bsdf", "emission_front_only", "emission_flat", "emission_no_coat"):
+            raise ValueError(f"Unknown Bathroom light mode: {mode}")
+
+        def restrict_emission():
+            for mat in bpy.data.materials:
+                if mode == "emission_high_bsdf":
+                    mat.cycles.emission_sampling = "NONE"
+                    continue
+                if mat.node_tree:
+                    for node in mat.node_tree.nodes:
+                        if node.type == "BSDF_PRINCIPLED":
+                            strength = node.inputs["Emission Strength"]
+                            if mode == "emission_flat":
+                                if not strength.is_linked and strength.default_value == 0.0:
+                                    for key, value in (("Base Color", (0.5, 0.5, 0.5, 1.0)), ("Metallic", 0.0),
+                                                       ("Specular IOR Level", 0.0), ("Coat Weight", 0.0),
+                                                       ("Transmission Weight", 0.0), ("Normal", None)):
+                                        socket = node.inputs[key]
+                                        for link in list(socket.links):
+                                            mat.node_tree.links.remove(link)
+                                        if value is not None:
+                                            socket.default_value = value
+                                continue
+                            if mode == "emission_front_only":
+                                if mat.use_backface_culling and not strength.is_linked and strength.default_value > 0.0:
+                                    geom = mat.node_tree.nodes.new("ShaderNodeNewGeometry")
+                                    mask = mat.node_tree.nodes.new("ShaderNodeMath")
+                                    mask.operation = "MULTIPLY_ADD"
+                                    mask.inputs[1].default_value = -strength.default_value
+                                    mask.inputs[2].default_value = strength.default_value
+                                    mat.node_tree.links.new(geom.outputs["Backfacing"], mask.inputs[0])
+                                    mat.node_tree.links.new(mask.outputs[0], strength)
+                                continue
+                            for link in list(strength.links):
+                                mat.node_tree.links.remove(link)
+                            strength.default_value = 0.0
+
+        suffix = "_" + mode if mode else ""
+        optix_denoise = os.environ.get("VORTEX_BATHROOM_OPTIX_DENOISE") == "1"
+        if optix_denoise:
+            suffix += "_optix_denoised"
+        render_glb("Bathroom", "assets/gltf/bathroom/bathroom_extended.gltf",
+                   f"output/blender_Bathroom_controlled{suffix}.png", False, controlled=True, asset_camera=True,
+                   world_color=0.0 if mode.startswith("emission_") else 0.5,
+                   samples=1024 if mode.startswith("emission_high") or mode in ("emission_front_only", "emission_flat", "emission_no_coat") else 256 if mode else None,
+                   optix_denoise=optix_denoise,
+                   material_probe=restrict_emission if mode in ("world_only", "emission_high_bsdf", "emission_front_only", "emission_flat", "emission_no_coat") else None)
+    elif os.environ.get("VORTEX_SOFA_COMPARE") == "1":
         name = "SheenWoodLeatherSofa"
         shared_sky = os.environ.get("VORTEX_SOFA_SHARED_SKY") == "1"
         suffix = "_shared_sky" if shared_sky else ""

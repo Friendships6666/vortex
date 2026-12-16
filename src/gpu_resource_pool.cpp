@@ -43,35 +43,46 @@ std::uint64_t splitmix64(std::uint64_t x) noexcept {
 
 void hash_bytes(const void* data, const std::size_t size, std::uint64_t& h1, std::uint64_t& h2) noexcept {
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    if (size <= 16384U) {
-        std::size_t i = 0;
-        while (i + 8 <= size) {
-            std::uint64_t v = 0;
-            std::memcpy(&v, bytes + i, 8);
-            h1 = splitmix64(h1 ^ v);
-            h2 = splitmix64(h2 + (v * 0x9E3779B97F4A7C15ULL));
-            i += 8;
-        }
-        if (i < size) {
-            std::uint64_t tail = 0;
-            std::memcpy(&tail, bytes + i, size - i);
-            h1 = splitmix64(h1 ^ tail);
-            h2 = splitmix64(h2 + tail);
-        }
-        return;
-    }
-
-    // Fast O(1) strided hashing for large buffers (2K/4K textures & dense meshes)
     h1 = splitmix64(h1 ^ size);
     h2 = splitmix64(h2 + size);
-    constexpr std::size_t kSamples = 128U;
-    const std::size_t step = (size - 64U) / kSamples;
-    for (std::size_t s = 0; s <= kSamples; ++s) {
-        const std::size_t off = (s == kSamples) ? (size - 8U) : (s * step);
+
+    // Full-buffer 4-lane unrolled hashing: prevents collisions on sparse 2K/4K textures
+    // (e.g. emissive/mask maps that are mostly black) while staying >20 GB/s.
+    std::uint64_t a0 = h1;
+    std::uint64_t a1 = h2;
+    std::uint64_t a2 = h1 ^ 0x9E3779B97F4A7C15ULL;
+    std::uint64_t a3 = h2 ^ 0xBF58476D1CE4E5B9ULL;
+    std::size_t i = 0;
+    while (i + 32U <= size) {
+        std::uint64_t v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+        std::memcpy(&v0, bytes + i + 0U, 8);
+        std::memcpy(&v1, bytes + i + 8U, 8);
+        std::memcpy(&v2, bytes + i + 16U, 8);
+        std::memcpy(&v3, bytes + i + 24U, 8);
+        a0 = (a0 ^ v0) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL;
+        a1 = (a1 ^ v1) * 0xBF58476D1CE4E5B9ULL + 0x94D049BB133111EBULL;
+        a2 = (a2 ^ v2) * 0x94D049BB133111EBULL + 0x9E3779B97F4A7C15ULL;
+        a3 = (a3 ^ v3) * 0xD6E8FEB86659FD93ULL + 0xBF58476D1CE4E5B9ULL;
+        a0 ^= a0 >> 31U;
+        a1 ^= a1 >> 29U;
+        a2 ^= a2 >> 33U;
+        a3 ^= a3 >> 27U;
+        i += 32U;
+    }
+    h1 = splitmix64(a0 ^ a1 ^ a2 ^ a3);
+    h2 = splitmix64((a0 + a3) ^ (a1 + a2));
+    while (i + 8U <= size) {
         std::uint64_t v = 0;
-        std::memcpy(&v, bytes + off, 8);
+        std::memcpy(&v, bytes + i, 8);
         h1 = splitmix64(h1 ^ v);
         h2 = splitmix64(h2 + (v * 0x9E3779B97F4A7C15ULL));
+        i += 8U;
+    }
+    if (i < size) {
+        std::uint64_t tail = 0;
+        std::memcpy(&tail, bytes + i, size - i);
+        h1 = splitmix64(h1 ^ tail);
+        h2 = splitmix64(h2 + tail);
     }
 }
 

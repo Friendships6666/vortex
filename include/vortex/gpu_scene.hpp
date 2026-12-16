@@ -83,6 +83,7 @@ struct GpuOpenPbrShader {
     // Thin-film
     float thin_film_weight{0.0F};
     float thin_film_thickness{0.5F};
+    float thin_film_thickness_min{0.0F};
     float thin_film_ior{1.4F};
 
     // Emission
@@ -126,6 +127,7 @@ struct GpuOpenPbrShader {
     GpuTextureBinding occlusion_map_tex{};
     GpuTextureBinding diffuse_transmission_weight_tex{};
     GpuTextureBinding diffuse_transmission_color_tex{};
+    GpuTextureBinding specular_anisotropy_tex{};
 };
 
 struct GpuAnimeShader {
@@ -192,8 +194,13 @@ struct GpuMaskedMixShader {
     float mask{0.5F};
 };
 
+enum class GpuVolumeKind : std::uint32_t {
+    Homogeneous = 0U,
+    Heterogeneous = 1U,
+};
+
 struct GpuVolumeArt {
-    std::uint32_t kind{0U};   // 0=Homogeneous, 1=Heterogeneous
+    GpuVolumeKind kind{GpuVolumeKind::Homogeneous};
     std::uint32_t format{0U}; // 0=NanoVDB, 1=OpenVDB, 2=RawDense
     float scatter_color[3]{1.0F, 1.0F, 1.0F};
     float absorption_color[3]{0.0F, 0.0F, 0.0F};
@@ -285,6 +292,52 @@ enum class GpuLightKind : std::uint32_t {
     Laser = 4,
 };
 
+enum class GpuAreaLightShape : std::uint32_t {
+    Rectangle = 0U,
+    Disk = 1U,
+    Sphere = 2U,
+    Cylinder = 3U,
+};
+
+enum class GpuCameraProjection : std::uint32_t {
+    Perspective = 0U,
+    Orthographic = 1U,
+    Equirectangular = 2U,
+    Fisheye = 3U,
+};
+
+enum class GpuEnvironmentKind : std::uint32_t {
+    ConstantColor = 0U,
+    HdriMap = 1U,
+    PhysicalSky = 2U,
+    Procedural = 3U,
+};
+
+enum class GpuIntegratorKind : std::uint32_t {
+    PathTracing = 0U,
+    DirectLighting = 1U,
+    DebugAlbedo = 2U,
+    DebugNormal = 3U,
+    DebugHeatmap = 4U,
+};
+
+enum class GpuSamplerKind : std::uint32_t {
+    Pcg = 0U,
+    Sobol = 1U,
+    Halton = 2U,
+};
+
+enum class GpuAlphaMode : std::uint32_t {
+    Opaque = 0U,
+    Mask = 1U,
+    Blend = 2U,
+};
+
+enum class GpuLobeKind : std::uint32_t {
+    Diffuse = 0U,
+    Glossy = 1U,
+};
+
 struct GpuLight {
     GpuLightKind kind{GpuLightKind::Point};
     float position[3]{};
@@ -296,7 +349,7 @@ struct GpuLight {
     float radius{};
     float outer_angle{45.0F};
     float inner_blend{0.2F};
-    std::uint32_t area_shape{0U}; // 0=Rectangle, 1=Disk, 2=Sphere, 3=Cylinder
+    GpuAreaLightShape area_shape{GpuAreaLightShape::Rectangle};
     float size_xy[2]{1.0F, 1.0F};
     float spread_angle_rad{3.14159265F};
     float angular_diameter_rad{0.00925F};
@@ -312,7 +365,7 @@ struct GpuLight {
 };
 
 struct GpuCamera {
-    std::uint32_t projection{0U}; // 0=Perspective, 1=Orthographic, 2=Equirectangular, 3=Fisheye
+    GpuCameraProjection projection{GpuCameraProjection::Perspective};
     float position[3]{0.0F, 0.0F, 3.0F};
     float forward[3]{0.0F, 0.0F, -1.0F};
     float right[3]{1.0F, 0.0F, 0.0F};
@@ -347,7 +400,7 @@ struct GpuCamera {
 };
 
 struct GpuEnvironment {
-    std::uint32_t kind{3U}; // 0=ConstantColor, 1=HdriMap, 2=PhysicalSky, 3=Procedural
+    GpuEnvironmentKind kind{GpuEnvironmentKind::Procedural};
     float background_color[3]{0.03F, 0.05F, 0.09F};
     float tint[3]{1.0F, 1.0F, 1.0F};
     float intensity{1.0F};
@@ -388,8 +441,8 @@ struct GpuEnvironment {
 };
 
 struct GpuIntegrator {
-    std::uint32_t kind{0U};       // 0=PathTracing, 1=DirectLighting, 2=DebugAlbedo, 3=DebugNormal, 4=DebugHeatmap
-    std::uint32_t sampler{0U};    // 0=Pcg, 1=Sobol, 2=Halton
+    GpuIntegratorKind kind{GpuIntegratorKind::PathTracing};
+    GpuSamplerKind sampler{GpuSamplerKind::Sobol};
     std::uint32_t max_bounces{4U};
     std::uint32_t diffuse_bounces{4U};
     std::uint32_t glossy_bounces{4U};
@@ -397,14 +450,15 @@ struct GpuIntegrator {
     std::uint32_t adaptive_sampling{0U};
     float adaptive_threshold{0.01F};
     std::uint32_t adaptive_min_samples{16U};
-    std::uint32_t rr_start_bounce{2U};
-    float rr_min_survival{0.05F};
+    std::uint32_t rr_start_bounce{3U};
+    float rr_min_survival{0.25F};
     float clamp_direct{0.0F};
     float clamp_indirect{10.0F};
     std::uint32_t enable_reflective_caustics{1U};
     float sample_jitter{1.0F};
     std::uint32_t enable_ser{0U};
     std::uint32_t enable_nrc{0U};
+    std::uint32_t enable_path_guiding{0U};
     std::uint32_t enable_mega_geometry{0U};
     float volume_step_rate{1.0F};
     std::uint32_t volume_max_steps{256U};
@@ -498,6 +552,40 @@ struct GpuAntiAliasing {
     float filter_inv_cdf[128]{};     // Normalized 1D inverse CDF over [-0.5, +0.5]
 };
 
+struct GpuEmissiveTri {
+    float v0[3];
+    float v1[3];
+    float v2[3];
+    float normal[3];
+    float area;
+    float radiance[3];
+    float pdf_discrete;
+    std::uint32_t double_sided;
+    std::uint32_t padding[3];
+};
+
+struct alignas(16) GpuPathGuideCell {
+    float sum_dir0[3]{}; // Lobe 0 radiance-weighted world direction
+    float sum_w0{0.0F};  // Lobe 0 total radiance weight
+    float sum_dir1[3]{}; // Lobe 1 radiance-weighted world direction
+    float sum_w1{0.0F};  // Lobe 1 total radiance weight
+    std::uint32_t sample_count{0U};
+    std::uint32_t padding[3]{};
+};
+
+struct GpuLightTreeNode {
+    float bbox_min[3];
+    float energy;
+    float bbox_max[3];
+    float cos_theta_o;             // cosine of bounding cone half-angle around axis
+    float axis[3];                 // average emission orientation axis
+    float cos_theta_e;             // cosine of emission cone half-angle (-1.0 for isotropic)
+    std::uint32_t left_or_first;   // internal: left child idx; leaf: first light idx in sorted_indices
+    std::uint32_t right_or_count;  // internal: right child idx; leaf: light count (> 0 means leaf)
+    std::uint32_t is_leaf;
+    std::uint32_t padding;
+};
+
 struct GpuScene {
     std::uint64_t meshes{};
     std::uint32_t mesh_count{};
@@ -519,6 +607,14 @@ struct GpuScene {
     std::uint32_t texture_count{};
     std::uint64_t lights{};
     std::uint32_t light_count{};
+    std::uint64_t emissive_tris{};
+    std::uint64_t emissive_cdf{};
+    std::uint32_t emissive_tri_count{};
+    float emissive_total_power{};
+    std::uint64_t light_tree_nodes{};
+    std::uint64_t light_tree_indices{};
+    std::uint32_t light_tree_node_count{};
+    std::uint32_t light_tree_padding{};
     std::uint64_t volume_arts{};
     std::uint32_t volume_art_count{};
     std::uint64_t volume_instances{};
@@ -546,6 +642,13 @@ struct LaunchParams {
     std::uint64_t object_id_buffer{};
     std::uint64_t nrc_hash_table{};
     std::uint32_t nrc_hash_size{0U};
+    std::uint64_t path_guide_cells{};
+    std::uint64_t path_guide_train_cells{};
+    std::uint32_t path_guide_size{0U};
+    float path_guide_cell_size{0.25F};
+    std::uint32_t path_guide_pass{0U};
+    std::uint32_t path_guide_final_pass{1U};
+    std::uint32_t sample_offset{0U};
     std::uint32_t width{512};
     std::uint32_t height{512};
     std::uint32_t spp{64};

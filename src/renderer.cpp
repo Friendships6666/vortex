@@ -31,6 +31,65 @@ const T* find_by_id(const std::vector<T>& values, const Id id) {
     return it != values.end() ? &(*it) : nullptr;
 }
 
+std::expected<void, Error> validate_surface_shader_references(
+    const SurfaceShaderAsset& surface,
+    const ResourcePool& rp,
+    const ArtPool& ap) {
+    auto check_tex = [&](const TextureBinding& tb) {
+        return tb.texture_id == 0 || find_by_id(rp.textures, tb.texture_id) != nullptr;
+    };
+    auto check_param = [&](const auto& param) {
+        if (const auto* tb = std::get_if<TextureBinding>(&param)) {
+            return check_tex(*tb);
+        }
+        return true;
+    };
+    return std::visit([&](const auto& sh) -> std::expected<void, Error> {
+        using T = std::decay_t<decltype(sh)>;
+        if constexpr (std::is_same_v<T, MaskedMixShader>) {
+            if (find_by_id(ap.surfaces, sh.surface_a) == nullptr ||
+                find_by_id(ap.surfaces, sh.surface_b) == nullptr ||
+                !check_param(sh.mask)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "masked mix shader references missing surface or texture"});
+            }
+        } else if constexpr (std::is_same_v<T, OpenPbrShader>) {
+            if (!check_param(sh.base_weight) || !check_param(sh.base_color) ||
+                !check_param(sh.base_diffuse_roughness) || !check_param(sh.base_metalness) ||
+                !check_param(sh.subsurface_weight) || !check_param(sh.subsurface_color) ||
+                !check_param(sh.subsurface_radius) || !check_param(sh.subsurface_radius_scale) ||
+                !check_param(sh.subsurface_scatter_anisotropy) ||
+                !check_param(sh.specular_weight) || !check_param(sh.specular_color) ||
+                !check_param(sh.specular_roughness) || !check_param(sh.specular_roughness_anisotropy) ||
+                !check_param(sh.specular_ior) || !check_param(sh.specular_anisotropy_rotation) ||
+                !check_param(sh.coat_weight) || !check_param(sh.coat_color) ||
+                !check_param(sh.coat_roughness) || !check_param(sh.coat_roughness_anisotropy) ||
+                !check_param(sh.coat_ior) || !check_param(sh.coat_darkening) ||
+                !check_param(sh.coat_anisotropy_rotation) ||
+                !check_param(sh.fuzz_weight) || !check_param(sh.fuzz_color) || !check_param(sh.fuzz_roughness) ||
+                !check_param(sh.transmission_weight) || !check_param(sh.transmission_color) ||
+                !check_param(sh.transmission_depth) || !check_param(sh.transmission_scatter) ||
+                !check_param(sh.transmission_scatter_anisotropy) ||
+                !check_param(sh.transmission_dispersion_scale) || !check_param(sh.transmission_dispersion_abbe_number) ||
+                !check_param(sh.thin_film_weight) || !check_param(sh.thin_film_thickness) || !check_param(sh.thin_film_ior) ||
+                !check_param(sh.emission_luminance) || !check_param(sh.emission_color) ||
+                !check_param(sh.geometry_opacity) ||
+                !check_tex(sh.normal_map) || !check_tex(sh.coat_normal_map)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "openpbr shader references missing texture"});
+            }
+        } else if constexpr (std::is_same_v<T, AnimeShader>) {
+            if (!check_param(sh.base_color) || !check_param(sh.shadow_color) ||
+                !check_param(sh.threshold) || !check_param(sh.opacity) ||
+                !check_param(sh.deep_shadow_color) || !check_tex(sh.ramp_texture) ||
+                !check_tex(sh.sdf_face_shadow_map) || !check_param(sh.metalness) ||
+                !check_param(sh.roughness) || !check_param(sh.emission_color) ||
+                !check_tex(sh.matcap_texture) || !check_tex(sh.normal_map)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "anime shader references missing texture"});
+            }
+        }
+        return {};
+    }, surface.surface);
+}
+
 } // namespace
 
 StatusResult validate_scene(const SceneData& scene) {
@@ -59,44 +118,8 @@ StatusResult validate_scene(const SceneData& scene) {
     }
 
     for (const auto& surface : ap.surfaces) {
-        if (const auto* mix = std::get_if<MaskedMixShader>(&surface.surface)) {
-            if (find_by_id(ap.surfaces, mix->surface_a) == nullptr ||
-                find_by_id(ap.surfaces, mix->surface_b) == nullptr) {
-                return std::unexpected(Error{ErrorCode::MissingReference, "masked mix shader references missing surface"});
-            }
-        } else if (const auto* pbr = std::get_if<OpenPbrShader>(&surface.surface)) {
-            auto check_tex = [&](const TextureBinding& tb) {
-                return tb.texture_id == 0 || find_by_id(rp.textures, tb.texture_id) != nullptr;
-            };
-            auto check_param = [&](const auto& param) {
-                if (const auto* tb = std::get_if<TextureBinding>(&param)) {
-                    return check_tex(*tb);
-                }
-                return true;
-            };
-            if (!check_param(pbr->base_weight) || !check_param(pbr->base_color) ||
-                !check_param(pbr->base_diffuse_roughness) || !check_param(pbr->base_metalness) ||
-                !check_param(pbr->subsurface_weight) || !check_param(pbr->subsurface_color) ||
-                !check_param(pbr->subsurface_radius) || !check_param(pbr->subsurface_radius_scale) ||
-                !check_param(pbr->subsurface_scatter_anisotropy) ||
-                !check_param(pbr->specular_weight) || !check_param(pbr->specular_color) ||
-                !check_param(pbr->specular_roughness) || !check_param(pbr->specular_roughness_anisotropy) ||
-                !check_param(pbr->specular_ior) || !check_param(pbr->specular_anisotropy_rotation) ||
-                !check_param(pbr->coat_weight) || !check_param(pbr->coat_color) ||
-                !check_param(pbr->coat_roughness) || !check_param(pbr->coat_roughness_anisotropy) ||
-                !check_param(pbr->coat_ior) || !check_param(pbr->coat_darkening) ||
-                !check_param(pbr->coat_anisotropy_rotation) ||
-                !check_param(pbr->fuzz_weight) || !check_param(pbr->fuzz_color) || !check_param(pbr->fuzz_roughness) ||
-                !check_param(pbr->transmission_weight) || !check_param(pbr->transmission_color) ||
-                !check_param(pbr->transmission_depth) || !check_param(pbr->transmission_scatter) ||
-                !check_param(pbr->transmission_scatter_anisotropy) ||
-                !check_param(pbr->transmission_dispersion_scale) || !check_param(pbr->transmission_dispersion_abbe_number) ||
-                !check_param(pbr->thin_film_weight) || !check_param(pbr->thin_film_thickness) || !check_param(pbr->thin_film_ior) ||
-                !check_param(pbr->emission_luminance) || !check_param(pbr->emission_color) ||
-                !check_param(pbr->geometry_opacity) ||
-                !check_tex(pbr->normal_map) || !check_tex(pbr->coat_normal_map)) {
-                return std::unexpected(Error{ErrorCode::MissingReference, "openpbr shader references missing texture"});
-            }
+        if (auto res = validate_surface_shader_references(surface, rp, ap); !res) {
+            return res;
         }
     }
 
@@ -176,6 +199,65 @@ StatusResult validate_scene(const SceneData& scene) {
     }
 
     return {};
+}
+
+std::expected<void, Error> validate_surface_shader_references(
+    const SurfaceShaderAsset& surface,
+    const ResourcePool& rp,
+    const ArtPool& ap) {
+    auto check_tex = [&](const TextureBinding& tb) {
+        return tb.texture_id == 0 || find_by_id(rp.textures, tb.texture_id) != nullptr;
+    };
+    auto check_param = [&](const auto& param) {
+        if (const auto* tb = std::get_if<TextureBinding>(&param)) {
+            return check_tex(*tb);
+        }
+        return true;
+    };
+    return std::visit([&](const auto& sh) -> std::expected<void, Error> {
+        using T = std::decay_t<decltype(sh)>;
+        if constexpr (std::is_same_v<T, MaskedMixShader>) {
+            if (find_by_id(ap.surfaces, sh.surface_a) == nullptr ||
+                find_by_id(ap.surfaces, sh.surface_b) == nullptr ||
+                !check_param(sh.mask)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "masked mix shader references missing surface or texture"});
+            }
+        } else if constexpr (std::is_same_v<T, OpenPbrShader>) {
+            if (!check_param(sh.base_weight) || !check_param(sh.base_color) ||
+                !check_param(sh.base_diffuse_roughness) || !check_param(sh.base_metalness) ||
+                !check_param(sh.subsurface_weight) || !check_param(sh.subsurface_color) ||
+                !check_param(sh.subsurface_radius) || !check_param(sh.subsurface_radius_scale) ||
+                !check_param(sh.subsurface_scatter_anisotropy) ||
+                !check_param(sh.specular_weight) || !check_param(sh.specular_color) ||
+                !check_param(sh.specular_roughness) || !check_param(sh.specular_roughness_anisotropy) ||
+                !check_param(sh.specular_ior) || !check_param(sh.specular_anisotropy_rotation) ||
+                !check_param(sh.coat_weight) || !check_param(sh.coat_color) ||
+                !check_param(sh.coat_roughness) || !check_param(sh.coat_roughness_anisotropy) ||
+                !check_param(sh.coat_ior) || !check_param(sh.coat_darkening) ||
+                !check_param(sh.coat_anisotropy_rotation) ||
+                !check_param(sh.fuzz_weight) || !check_param(sh.fuzz_color) || !check_param(sh.fuzz_roughness) ||
+                !check_param(sh.transmission_weight) || !check_param(sh.transmission_color) ||
+                !check_param(sh.transmission_depth) || !check_param(sh.transmission_scatter) ||
+                !check_param(sh.transmission_scatter_anisotropy) ||
+                !check_param(sh.transmission_dispersion_scale) || !check_param(sh.transmission_dispersion_abbe_number) ||
+                !check_param(sh.thin_film_weight) || !check_param(sh.thin_film_thickness) || !check_param(sh.thin_film_ior) ||
+                !check_param(sh.emission_luminance) || !check_param(sh.emission_color) ||
+                !check_param(sh.geometry_opacity) ||
+                !check_tex(sh.normal_map) || !check_tex(sh.coat_normal_map)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "openpbr shader references missing texture"});
+            }
+        } else if constexpr (std::is_same_v<T, AnimeShader>) {
+            if (!check_param(sh.base_color) || !check_param(sh.shadow_color) ||
+                !check_param(sh.threshold) || !check_param(sh.opacity) ||
+                !check_param(sh.deep_shadow_color) || !check_tex(sh.ramp_texture) ||
+                !check_tex(sh.sdf_face_shadow_map) || !check_param(sh.metalness) ||
+                !check_param(sh.roughness) || !check_param(sh.emission_color) ||
+                !check_tex(sh.matcap_texture) || !check_tex(sh.normal_map)) {
+                return std::unexpected(Error{ErrorCode::MissingReference, "anime shader references missing texture"});
+            }
+        }
+        return {};
+    }, surface.surface);
 }
 
 } // namespace vortex

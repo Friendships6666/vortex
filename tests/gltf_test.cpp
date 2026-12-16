@@ -191,26 +191,63 @@ bool save_png(const char* path, const std::vector<std::uint8_t>& rgba, std::uint
 
 #include "gltf_tangent_regression.hpp"
 
-int main() {
+struct GltfTestOptions {
+    std::string normal_ir_path;
+    bool helmet_compare{false};
+    bool amber_compare{false};
+    bool sofa_compare{false};
+    bool sofa_shared_sky{false};
+    bool sofa_first_surface{false};
+    bool sofa_direct{false};
+    std::string ablation_mode;
+    bool batch30{false};
+    bool no_denoise{false};
+    bool enable_pg{false};
+    bool batch100{false};
+    bool batch100_resume{false};
+    bool save_tangent_pngs{false};
+};
+
+GltfTestOptions parse_gltf_test_options(int argc, char** argv) {
+    GltfTestOptions opts{};
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        auto next_val = [&]() -> std::string {
+            return (i + 1 < argc) ? std::string(argv[++i]) : std::string{};
+        };
+        if (arg == "--normal-ir") opts.normal_ir_path = next_val();
+        else if (arg == "--helmet-compare") opts.helmet_compare = true;
+        else if (arg == "--amber-compare") opts.amber_compare = true;
+        else if (arg == "--sofa-compare") opts.sofa_compare = true;
+        else if (arg == "--sofa-shared-sky") opts.sofa_shared_sky = true;
+        else if (arg == "--sofa-first-surface") opts.sofa_first_surface = true;
+        else if (arg == "--sofa-direct") opts.sofa_direct = true;
+        else if (arg == "--ablation") opts.ablation_mode = next_val();
+        else if (arg == "--batch30") opts.batch30 = true;
+        else if (arg == "--no-denoise") opts.no_denoise = true;
+        else if (arg == "--pg") opts.enable_pg = true;
+        else if (arg == "--batch100") opts.batch100 = true;
+        else if (arg == "--batch100-resume") opts.batch100_resume = true;
+        else if (arg == "--save-tangent-pngs") opts.save_tangent_pngs = true;
+    }
+    return opts;
+}
+
+int main(int argc, char** argv) {
     using namespace vortex;
     std::filesystem::create_directories("output");
-    const char* probe_ir = std::getenv("VORTEX_HELMET_NORMAL_IR");
-    OptixRenderer renderer(probe_ir == nullptr ? "" : probe_ir);
+    const GltfTestOptions opts = parse_gltf_test_options(argc, argv);
+    const bool has_probe_ir = !opts.normal_ir_path.empty();
+    OptixRenderer renderer(opts.normal_ir_path);
 
-    const char* compare = std::getenv("VORTEX_HELMET_COMPARE");
-    const char* amber_compare = std::getenv("VORTEX_AMBER_COMPARE");
-    const bool amber = amber_compare != nullptr && std::string_view(amber_compare) == "1";
-    const char* sofa_compare = std::getenv("VORTEX_SOFA_COMPARE");
-    const bool sofa = sofa_compare != nullptr && std::string_view(sofa_compare) == "1";
-    const char* shared_sky = std::getenv("VORTEX_SOFA_SHARED_SKY");
-    const bool sofa_sky = sofa && shared_sky != nullptr && std::string_view(shared_sky) == "1";
-    const char* first_surface = std::getenv("VORTEX_SOFA_HDRI_FIRST_SURFACE");
-    const bool sofa_first_surface = sofa_sky && first_surface != nullptr && std::string_view(first_surface) == "1";
-    VORTEX_TEST_CHECK(!sofa_first_surface || probe_ir == nullptr);
-    const char* direct = std::getenv("VORTEX_SOFA_DIRECT");
-    const bool sofa_direct = sofa && direct != nullptr && std::string_view(direct) == "1";
+    const bool amber = opts.amber_compare;
+    const bool sofa = opts.sofa_compare;
+    const bool sofa_sky = sofa && opts.sofa_shared_sky;
+    const bool sofa_first_surface = sofa_sky && opts.sofa_first_surface;
+    VORTEX_TEST_CHECK(!sofa_first_surface || !has_probe_ir);
+    const bool sofa_direct = sofa && opts.sofa_direct;
     VORTEX_TEST_CHECK(!(sofa_sky && sofa_direct));
-    if (sofa || amber || (compare != nullptr && std::string_view(compare) == "1")) {
+    if (sofa || amber || opts.helmet_compare) {
         const std::string name = sofa ? "SheenWoodLeatherSofa" : amber ? "MosquitoInAmber" : "DamagedHelmet";
         const auto asset = "assets/gltf/" + name + ".glb";
         const auto asset_path = std::filesystem::path(asset);
@@ -254,11 +291,10 @@ int main() {
                 .transform_row_major = Mat4{{1, 0, 0, 0, 0, 0.8F, 0.6F, 0, 0, -0.6F, 0.8F, 0, 0, 0, 0, 1}},
             });
         }
-        const char* ablation = std::getenv("VORTEX_HELMET_ABLATION");
-        const std::string_view mode = ablation == nullptr ? "" : ablation;
+        const std::string_view mode = opts.ablation_mode;
         VORTEX_TEST_CHECK(mode.empty() || mode == "normal" || mode == "ao" || mode == "emission" || mode == "metallic" || mode == "flip_normal_y" || mode == "flip_normal_x" ||
                           (sofa && (mode == "sheen" || mode == "fringe_two_sided")));
-        if (probe_ir != nullptr) {
+        if (has_probe_ir) {
             helmet.scene_settings.integrator.kind = IntegratorKind::DebugNormal;
             helmet.scene_settings.integrator.clamping.sample_jitter = 0.0F;
         }
@@ -292,7 +328,7 @@ int main() {
         if (sofa_sky) output += "_shared_sky";
         if (sofa_first_surface) output += "_first_surface";
         if (sofa_direct) output += "_direct";
-        if (probe_ir != nullptr) output += "_world_normal";
+        if (has_probe_ir) output += "_world_normal";
         if (!mode.empty()) output += "_" + std::string(mode);
         output += ".png";
         VORTEX_TEST_CHECK(save_png(output.c_str(), pixels, 960, 540));
@@ -301,7 +337,82 @@ int main() {
         return 0;
     }
 
-    if (test_gltf_tangents(renderer) != 0 || test_hdri_alpha_interaction(renderer) != 0) return 1;
+    if (opts.batch30) {
+        const bool no_denoise = opts.no_denoise;
+        const bool enable_pg = opts.enable_pg;
+        const char* names[] = {
+            "AttenuationTest", "AlphaBlendModeTest", "CompareAlphaCoverage", "CompareAmbientOcclusion", "CompareBaseColor",
+            "CompareEmissiveStrength", "CompareIor", "CompareIridescence", "CompareNormal", "CompareSpecular",
+            "CompareTransmission", "CompareVolume", "DiffuseTransmissionTeacup", "DiffuseTransmissionTest", "EmissiveStrengthTest",
+            "MetalRoughSpheres", "MetalRoughSpheresNoTextures", "MultiUVTest", "NegativeScaleTest", "NormalTangentMirrorTest",
+            "NormalTangentTest", "OrientationTest", "PotOfCoals", "CesiumMan", "BoxAnimated",
+            "BoxTextured", "BoxTexturedNonPowerOfTwo", "BoxInterleaved", "BoxVertexColors", "InterpolationTest"
+        };
+        for (const char* name : names) {
+            const auto ap = std::filesystem::path(std::string("assets/gltf/") + name + ".glb");
+            auto loaded = load_gltf_file((std::filesystem::exists(ap) ? ap : ".." / ap).string());
+            VORTEX_TEST_CHECK(loaded.has_value());
+            auto& sdata = *loaded;
+            sdata.render_settings = {.width = 960, .height = 540, .spp = 64};
+            sdata.scene_settings.denoiser = {.enabled = !no_denoise, .backend = DenoiserBackend::OptiX};
+            sdata.scene_settings.environment = {.kind = EnvironmentKind::ConstantColor, .background_color = {0.5F, 0.5F, 0.5F}};
+            sdata.scene_settings.integrator.bounces = {.max_bounces = 6, .diffuse_bounces = 6, .glossy_bounces = 6, .transmission_bounces = 6};
+            sdata.scene_settings.integrator.acceleration.enable_path_guiding = enable_pg;
+            std::vector<std::uint8_t> pixels(static_cast<std::size_t>(960) * 540 * 4U);
+            const auto t0 = std::chrono::steady_clock::now();
+            auto receipt = renderer.render_async(sdata);
+            VORTEX_TEST_CHECK(receipt.has_value());
+            VORTEX_TEST_CHECK(receipt->copy_to_host(pixels.data(), pixels.size()).has_value());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const std::string out_p = std::string(no_denoise ? "output/nodenoise_vortex_" : "output/vortex_") + name + "_controlled.png";
+            VORTEX_TEST_CHECK(save_png(out_p.c_str(), pixels, 960, 540));
+            std::cout << "[Vortex 30] " << name << " (960x540, 64 spp" << (no_denoise ? ", no-dn" : "") << "): " << ms << " ms\n";
+        }
+        return 0;
+    }
+
+    if (opts.batch100) {
+        std::filesystem::create_directories("output/batch100");
+        std::ifstream list_in("output/batch100_list.txt");
+        VORTEX_TEST_CHECK(list_in.is_open());
+        std::string name;
+        int idx = 0;
+        while (std::getline(list_in, name)) {
+            if (name.empty()) continue;
+            ++idx;
+            const std::string out_p = std::string("output/batch100/vortex_") + name + ".png";
+            if (opts.batch100_resume && std::filesystem::exists(out_p)) continue;
+            const auto ap = std::filesystem::path(std::string("assets/gltf/") + name + ".glb");
+            auto loaded = load_gltf_file((std::filesystem::exists(ap) ? ap : ".." / ap).string());
+            if (!loaded.has_value()) {
+                std::cout << "[Vortex 100] SKIP " << name << " (load failed)\n";
+                continue;
+            }
+            auto& sdata = *loaded;
+            sdata.render_settings = {.width = 1920, .height = 1080, .spp = 64};
+            sdata.scene_settings.denoiser = {.enabled = true, .backend = DenoiserBackend::OptiX};
+            sdata.scene_settings.environment = {.kind = EnvironmentKind::ConstantColor, .background_color = {0.5F, 0.5F, 0.5F}};
+            sdata.scene_settings.integrator.bounces = {.max_bounces = 6, .diffuse_bounces = 6, .glossy_bounces = 6, .transmission_bounces = 6};
+            std::vector<std::uint8_t> pixels(static_cast<std::size_t>(1920) * 1080 * 4U);
+            const auto t0 = std::chrono::steady_clock::now();
+            auto receipt = renderer.render_async(sdata);
+            if (!receipt.has_value() || !receipt->copy_to_host(pixels.data(), pixels.size()).has_value()) {
+                std::cout << "[Vortex 100] FAIL " << name << "\n";
+                continue;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            VORTEX_TEST_CHECK(save_png(out_p.c_str(), pixels, 1920, 1080));
+            std::cout << "[Vortex 100] [" << idx << "] " << name << " (1920x1080, 64 spp): " << ms << " ms\n" << std::flush;
+        }
+        return 0;
+    }
+
+    if (test_gltf_tangents(renderer, opts.save_tangent_pngs) != 0 ||
+        test_gltf_punctual_units() != 0 ||
+        test_gltf_clearcoat_ior() != 0 ||
+        test_hdri_alpha_interaction(renderer) != 0 ||
+        test_grazing_light_shadow(renderer) != 0 ||
+        test_double_sided_metal(renderer) != 0) return 1;
 
     MeshAsset floor_quad = make_quad(
         1,

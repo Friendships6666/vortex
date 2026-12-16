@@ -1,6 +1,6 @@
 // Included by gltf_test.cpp after importing vortex and configuring stb_image_write.
 namespace {
-std::vector<std::byte> tangent_fixture(bool authored) {
+std::vector<std::byte> tangent_fixture(bool authored, bool clearcoat = false) {
     // Identical surface and UVs, but opposite UV orientation on the two triangles.
     // The indexed version deliberately shares the two seam vertices.
     constexpr float pos[][3] = {{0,0,0}, {1,0,0}, {0,1,0}, {-1,0,0}};
@@ -62,8 +62,10 @@ std::vector<std::byte> tangent_fixture(bool authored) {
         accessor(0,"VEC3",",\"min\":[-1,0,0],\"max\":[1,1,0]") + ',' + accessor(1,"VEC3") + ',' + accessor(2,"VEC2") +
         ",{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}" +
         (authored ? ',' + accessor(5,"VEC4") : "") +
-        "],\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],"
-        "\"materials\":[{\"normalTexture\":{\"index\":0},\"pbrMetallicRoughness\":{\"metallicFactor\":0}}],"
+        "],\"images\":[{\"bufferView\":4,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}]," +
+        (clearcoat ? "\"extensionsUsed\":[\"KHR_materials_clearcoat\"]," : "") +
+        "\"materials\":[{\"normalTexture\":{\"index\":0},\"pbrMetallicRoughness\":{\"metallicFactor\":0}" +
+        (clearcoat ? ",\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1}}" : "") + "}]," +
         "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2" +
         (authored ? ",\"TANGENT\":4" : "") + "},\"indices\":3,\"material\":0}]}]}";
     while (json.size() % 4 != 0) json += ' ';
@@ -77,7 +79,49 @@ std::vector<std::byte> tangent_fixture(bool authored) {
     return glb;
 }
 
-int test_gltf_tangents(vortex::OptixRenderer& renderer) {
+int test_gltf_punctual_units() {
+    using namespace vortex;
+    constexpr std::string_view gltf = R"({
+        "asset":{"version":"2.0"}, "extensionsUsed":["KHR_lights_punctual"],
+        "extensions":{"KHR_lights_punctual":{"lights":[
+            {"type":"directional","intensity":683}, {"type":"point","intensity":1366},
+            {"type":"spot","intensity":2049}
+        ]}},
+        "scene":0, "scenes":[{"nodes":[0,1,2]}], "nodes":[
+            {"extensions":{"KHR_lights_punctual":{"light":0}}},
+            {"extensions":{"KHR_lights_punctual":{"light":1}}},
+            {"extensions":{"KHR_lights_punctual":{"light":2}}}
+        ]
+    })";
+    const auto scene = load_gltf_memory(std::as_bytes(std::span(gltf.data(), gltf.size())));
+    VORTEX_TEST_CHECK(scene);
+    const auto& lights = scene->light_pool.lights;
+    VORTEX_TEST_CHECK(lights.size() == 3);
+    VORTEX_TEST_CHECK(lights[0].intensity == 1.0F && std::holds_alternative<DirectionalLight>(lights[0].shape));
+    VORTEX_TEST_CHECK(std::get<DirectionalLight>(lights[0].shape).angular_diameter == 0.0F);
+    VORTEX_TEST_CHECK(lights[1].intensity == 2.0F && std::holds_alternative<PointLight>(lights[1].shape));
+    VORTEX_TEST_CHECK(lights[2].intensity == 3.0F && std::holds_alternative<SpotLight>(lights[2].shape));
+    return 0;
+}
+
+int test_gltf_clearcoat_ior() {
+    using namespace vortex;
+    const auto scene = load_gltf_memory(tangent_fixture(false, true));
+    VORTEX_TEST_CHECK(scene);
+    int coated = 0;
+    for (const auto& surface : scene->art_pool.surfaces) {
+        const auto* shader = std::get_if<OpenPbrShader>(&surface.surface);
+        if (shader && std::get<float>(shader->coat_weight) == 1.0F) {
+            VORTEX_TEST_CHECK(std::get<float>(shader->coat_ior) == 1.5F);
+            ++coated;
+        }
+    }
+    VORTEX_TEST_CHECK(coated == 1);
+    VORTEX_TEST_CHECK(std::get<float>(OpenPbrShader{}.coat_ior) == 1.6F);
+    return 0;
+}
+
+int test_gltf_tangents(vortex::OptixRenderer& renderer, const bool save_tangent_pngs = false) {
     using namespace vortex;
     auto generated = load_gltf_memory(tangent_fixture(false));
     auto authored = load_gltf_memory(tangent_fixture(true));
@@ -103,7 +147,9 @@ int test_gltf_tangents(vortex::OptixRenderer& renderer) {
         scene.scene_settings.denoiser.enabled = false;
         scene.scene_settings.camera.position = {0,0.35F,4};
         scene.scene_settings.camera.target = {0,0.35F,0};
-        // Keep the default sky directional so the normal map affects the radiance.
+        // Use directional sky facing the +Z quad so the normal map affects the radiance.
+        scene.scene_settings.environment.kind = EnvironmentKind::PhysicalSky;
+        scene.scene_settings.environment.physical_sky.sun_azimuth = 180.0F;
         scene.binding.instances.front().transform_row_major = Mat4{{sx,0,0,0, 0,0.65F,0,0, 0,0,1.8F,0, 0,0,0,1}};
         auto receipt = renderer.render_async(scene);
         return receipt && receipt->copy_to_host(output.data(),output.size());
@@ -116,7 +162,7 @@ int test_gltf_tangents(vortex::OptixRenderer& renderer) {
             [](int x,int y) { return std::max(x,y); }, [](int x,int y) { return std::abs(x-y); });
         std::cout << "[glTF tangent] scale x=" << sx << ": max RGBA8 delta=" << max_error << '\n';
         VORTEX_TEST_CHECK(max_error <= 1);
-        if (std::getenv("VORTEX_TANGENT_TEST_PNG")) {
+        if (save_tangent_pngs) {
             const auto* path = sx > 0 ? "output/gltf_tangent_nonuniform.png" : "output/gltf_tangent_mirrored.png";
             VORTEX_TEST_CHECK(save_png(path, lhs, 128, 96));
         }
@@ -140,9 +186,9 @@ int test_hdri_alpha_interaction(vortex::OptixRenderer& renderer) {
         VORTEX_TEST_CHECK(shader);
         shader->normal_map = {};
     }
-    TextureAsset sky{.id = 99, .width = 8, .height = 4, .format = PixelFormat::RGBA32F,
+    TextureAsset sky{.id = 99, .width = 1, .height = 1, .format = PixelFormat::RGBA32F,
                      .color_space = ColorSpace::Linear};
-    const std::vector<float> texels(8 * 4 * 4, 1.0F);
+    const std::vector<float> texels(4, 1.0F);
     const auto* bytes = reinterpret_cast<const std::byte*>(texels.data());
     sky.pixels.assign(bytes, bytes + texels.size() * sizeof(float));
     scene->resource_pool.textures.push_back(std::move(sky));
@@ -169,6 +215,84 @@ int test_hdri_alpha_interaction(vortex::OptixRenderer& renderer) {
     }
     VORTEX_TEST_CHECK(render(blend));
     VORTEX_TEST_CHECK(opaque == blend);
+    scene->scene_settings.environment = {.kind = EnvironmentKind::ConstantColor,
+                                         .background_color = {1, 1, 1}};
+    VORTEX_TEST_CHECK(render(blend));
+    VORTEX_TEST_CHECK(opaque == blend);
+    // With no continuation rays, turning off environment sampling reproduces the omission.
+    scene->scene_settings.environment.hdri.enable_mis = false;
+    VORTEX_TEST_CHECK(render(blend));
+    std::cout << "[Constant environment] lit=" << int(*darkest) << " disabled="
+              << int(*std::min_element(blend.begin(), blend.end())) << '\n';
+    VORTEX_TEST_CHECK(*std::min_element(blend.begin(), blend.end()) == 0);
+    return 0;
+}
+int test_grazing_light_shadow(vortex::OptixRenderer& renderer) {
+    using namespace vortex;
+    auto scene = load_gltf_memory(tangent_fixture(true));
+    VORTEX_TEST_CHECK(scene);
+    for (auto& surface : scene->art_pool.surfaces) {
+        std::get<OpenPbrShader>(surface.surface).normal_map = {};
+    }
+    scene->scene_settings.camera.position = {0.2F, 0.35F, 4};
+    scene->scene_settings.camera.target = {0.2F, 0.35F, 0};
+    scene->scene_settings.environment = {.kind = EnvironmentKind::ConstantColor, .background_color = {0, 0, 0}};
+    scene->scene_settings.denoiser.enabled = false;
+    scene->scene_settings.integrator.bounces.max_bounces = 1;
+    scene->render_settings = {.width = 48, .height = 48, .spp = 16};
+    scene->light_pool.lights = {{.id = 1, .shape = DirectionalLight{.angular_diameter = 0},
+        .transform_row_major = Mat4{{0.01F,0,0.99995F,0, 0,1,0,0, -0.99995F,0,0.01F,0, 0,0,0,1}},
+        .intensity = 35.0F}};
+    const auto render_center = [&]() -> int {
+        std::vector<std::uint8_t> pixels(48 * 48 * 4);
+        auto r = renderer.render_async(*scene);
+        return r && r->copy_to_host(pixels.data(), pixels.size()) ? pixels[(24 * 48 + 24) * 4] : -1;
+    };
+    const int lit = render_center();
+    VORTEX_TEST_CHECK(lit > 10);
+    scene->resource_pool.meshes.push_back(make_quad(99, {0.6F,-1,0.001F}, {0.6F,-1,0.05F},
+        {0.6F,2,0.05F}, {0.6F,2,0.001F}, {-1,0,0}));
+    const auto profile = std::get<MeshBinding>(scene->binding.instances.front().target).slices.front().art_profile_id;
+    scene->binding.instances.push_back({.id = 99, .target = MeshBinding{.mesh_id = 99,
+        .slices = {{.first_triangle = 0, .triangle_count = 2, .art_profile_id = profile}}}});
+    const int blocked = render_center();
+    std::cout << "[Grazing shadow] lit=" << lit << " blocked=" << blocked << '\n';
+    VORTEX_TEST_CHECK(blocked >= 0 && blocked <= 2);
+    return 0;
+}
+int test_double_sided_metal(vortex::OptixRenderer& renderer) {
+    using namespace vortex;
+    auto scene = load_gltf_memory(tangent_fixture(true));
+    VORTEX_TEST_CHECK(scene);
+    for (auto& surface : scene->art_pool.surfaces) {
+        auto& shader = std::get<OpenPbrShader>(surface.surface);
+        shader.normal_map = {};
+        shader.double_sided = true;
+        shader.base_metalness = 1.0F;
+        shader.specular_roughness = 0.25F;
+    }
+    scene->scene_settings.camera.position = {2.2F, 0.35F, -3};
+    scene->scene_settings.camera.target = {0.2F, 0.35F, 0};
+    scene->scene_settings.environment = {.kind = EnvironmentKind::ConstantColor, .background_color = {0, 0, 0}};
+    scene->scene_settings.denoiser.enabled = false;
+    scene->scene_settings.integrator.bounces.max_bounces = 1;
+    scene->render_settings = {.width = 48, .height = 48, .spp = 16};
+    scene->light_pool.lights = {{.id = 1, .shape = DirectionalLight{.angular_diameter = 0},
+        .transform_row_major = Mat4{{-0.8320503F,0,-0.5547002F,0, 0,1,0,0, 0.5547002F,0,-0.8320503F,0, 0,0,0,1}},
+        .intensity = 0.025F}};
+    const auto render_center = [&]() -> int {
+        std::vector<std::uint8_t> pixels(48 * 48 * 4);
+        auto r = renderer.render_async(*scene);
+        return r && r->copy_to_host(pixels.data(), pixels.size()) ? pixels[(24 * 48 + 24) * 4] : -1;
+    };
+    const int back = render_center();
+    for (auto& mesh : scene->resource_pool.meshes) {
+        for (auto& n : mesh.normals) n = {-n.x, -n.y, -n.z};
+        for (std::size_t i = 0; i < mesh.indices.size(); i += 3) std::swap(mesh.indices[i + 1], mesh.indices[i + 2]);
+    }
+    const int front = render_center();
+    std::cout << "[Double-sided metal] front=" << front << " back=" << back << '\n';
+    VORTEX_TEST_CHECK(front > 50 && front < 250 && back > 50 && std::abs(front - back) <= 2);
     return 0;
 }
 } // namespace

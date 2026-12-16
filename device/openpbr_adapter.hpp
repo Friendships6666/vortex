@@ -49,10 +49,11 @@ __device__ __forceinline__ OpenPBR_ResolvedInputs openpbr_resolve_inputs(
     in.subsurface_radius_scale = max(vec3(s.subsurface_radius_scale[0], s.subsurface_radius_scale[1], s.subsurface_radius_scale[2]), 0.0f);
     in.subsurface_scatter_anisotropy = clamp(s.subsurface_scatter_anisotropy, -0.99f, 0.99f);
 
-    // Specular
+    // Specular (glTF 2.0 KHR_materials_specular allows specularColorFactor > 1.0)
     in.specular_weight = fmaxf(s.specular_weight, 0.0f);
-    in.specular_color = clamp(vec3(s.specular_color[0], s.specular_color[1], s.specular_color[2]), 0.0f, 1.0f);
-    in.specular_roughness = clamp(s.specular_roughness, 0.01f, 1.0f);
+    in.specular_color = max(vec3(s.specular_color[0], s.specular_color[1], s.specular_color[2]), 0.0f);
+    // OpenPBR already bounds microfacet alpha internally.
+    in.specular_roughness = clamp(s.specular_roughness, 0.0f, 1.0f);
     in.specular_roughness_anisotropy = clamp(s.specular_roughness_anisotropy, 0.0f, 1.0f);
     in.specular_ior = clamp(s.specular_ior, 1.0f, 4.0f);
     const float spec_rot_rad = s.specular_anisotropy_rotation * 6.28318530718f;
@@ -113,9 +114,10 @@ __device__ __forceinline__ OpenPBR_PreparedBsdf vortex_openpbr_prepare(
 
 __device__ __forceinline__ vec3 vortex_openpbr_eval(
     const OpenPBR_PreparedBsdf& prepared,
-    const vec3 light_dir) {
+    const vec3 light_dir,
+    const float diffuse_scale = 1.0f) {
     const OpenPBR_DiffuseSpecular val = ::openpbr_eval(prepared, normalize(light_dir));
-    return openpbr_get_sum_of_diffuse_specular(val);
+    return val.diffuse * diffuse_scale + val.specular;
 }
 
 __device__ __forceinline__ bool vortex_openpbr_sample(

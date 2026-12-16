@@ -73,8 +73,8 @@ int main() {
         .bounds_max = {static_cast<float>(bbox.max()[0]), static_cast<float>(bbox.max()[1]), static_cast<float>(bbox.max()[2])},
         .voxel_size = {0.035F, 0.035F, 0.035F},
     };
-    nvdb_vol.data.resize(nvdb_handle.size());
-    std::memcpy(nvdb_vol.data.data(), nvdb_handle.data(), nvdb_handle.size());
+    nvdb_vol.data.resize(nvdb_handle.bufferSize());
+    std::memcpy(nvdb_vol.data.data(), nvdb_handle.data(), nvdb_handle.bufferSize());
 
     MeshAsset floor_quad = make_quad(
         1,
