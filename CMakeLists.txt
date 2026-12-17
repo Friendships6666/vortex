@@ -12,7 +12,11 @@ set(CMAKE_CUDA_ARCHITECTURES ${VORTEX_CUDA_ARCHITECTURES})
 
 find_package(CUDAToolkit REQUIRED)
 
-set(VORTEX_OPTIX_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/optix-dev/include)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/optix-dev/include/optix.h")
+    set(VORTEX_OPTIX_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/optix-dev/include CACHE PATH "OptiX include directory")
+else()
+    set(VORTEX_OPTIX_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/optix-dev/include CACHE PATH "OptiX include directory")
+endif()
 set(VORTEX_RENDER_IR ${CMAKE_CURRENT_BINARY_DIR}/vortex_render.optixir)
 
 find_path(VORTEX_NANOVDB_INCLUDE_DIR nanovdb/NanoVDB.h HINTS /usr/include /usr/local/include)
