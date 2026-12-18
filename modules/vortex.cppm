@@ -531,6 +531,9 @@ struct VolumeAsset {
     Vec3 bounds_min{};
     Vec3 bounds_max{};
     Vec3 voxel_size{};
+    std::uint32_t dim_x{};
+    std::uint32_t dim_y{};
+    std::uint32_t dim_z{};
     std::vector<std::byte> data;
 };
 
@@ -744,6 +747,7 @@ struct VolumeArtAsset {
     float height_falloff{0.0F};
     float base_height{0.0F};
     float multi_scatter_boost{0.25F};
+    float phase_rayleigh_weight{0.0F};
 };
 
 struct SurfaceModifierAsset {

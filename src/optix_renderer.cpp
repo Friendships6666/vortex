@@ -622,19 +622,37 @@ RenderResult OptixRenderer::render_async(
         gpu_textures[i] = entry.gpu_handle;
     }
 
-    std::vector<CUdeviceptr> vol_ptrs;
-    vol_ptrs.reserve(scene.resource_pool.volumes.size());
+    std::vector<internal::VolumeGpuView> vol_views;
+    vol_views.reserve(scene.resource_pool.volumes.size());
     for (const auto& vol : scene.resource_pool.volumes) {
-        vol_ptrs.push_back(impl_->resource_pool->acquire_volume(vol, stream));
+        vol_views.push_back(impl_->resource_pool->acquire_volume(vol, stream));
     }
     for (std::size_t i = 0; i < lowered.volume_arts.size(); ++i) {
+        auto& gva = lowered.volume_arts[i];
         const std::uint32_t ridx = lowered.volume_art_resource_indices[i];
-        if (ridx < vol_ptrs.size()) {
-            lowered.volume_arts[i].device_ptr = static_cast<std::uint64_t>(vol_ptrs[ridx]);
+        if (ridx < vol_views.size()) {
+            const auto& view = vol_views[ridx];
+            gva.device_ptr = static_cast<std::uint64_t>(view.data_ptr);
+            gva.majorant_ptr = static_cast<std::uint64_t>(view.majorant_ptr);
+            gva.majorant_dim_x = view.majorant_dim_x;
+            gva.majorant_dim_y = view.majorant_dim_y;
+            gva.majorant_dim_z = view.majorant_dim_z;
+            gva.max_density = std::max(view.max_value, 1.0e-6F);
+        } else {
+            gva.max_density = 1.0F;
         }
         const std::uint32_t tidx = lowered.volume_art_temp_resource_indices[i];
-        if (tidx < vol_ptrs.size()) {
-            lowered.volume_arts[i].temperature_device_ptr = static_cast<std::uint64_t>(vol_ptrs[tidx]);
+        if (tidx < vol_views.size()) {
+            const auto& temp_view = vol_views[tidx];
+            gva.temperature_device_ptr = static_cast<std::uint64_t>(temp_view.data_ptr);
+            const auto& temp_asset = scene.resource_pool.volumes[tidx];
+            gva.temperature_format = static_cast<std::uint32_t>(temp_asset.format);
+            gva.temperature_bounds_min[0] = temp_asset.bounds_min.x;
+            gva.temperature_bounds_min[1] = temp_asset.bounds_min.y;
+            gva.temperature_bounds_min[2] = temp_asset.bounds_min.z;
+            gva.temperature_bounds_max[0] = temp_asset.bounds_max.x;
+            gva.temperature_bounds_max[1] = temp_asset.bounds_max.y;
+            gva.temperature_bounds_max[2] = temp_asset.bounds_max.z;
         }
     }
     for (const auto& curve : scene.resource_pool.curves) {
@@ -654,7 +672,7 @@ RenderResult OptixRenderer::render_async(
             std::memcpy(inst.transform, inst_data.transform_row_major, sizeof(float) * 12);
             inst.instanceId = static_cast<unsigned int>(i);
             inst.sbtOffset = 0;
-            inst.visibilityMask = 1;
+            inst.visibilityMask = (inst_data.cast_shadow != 0U) ? 0xFFU : 0x02U;
             inst.flags = OPTIX_INSTANCE_FLAG_NONE;
             inst.traversableHandle = gas_handles[inst_data.mesh_index];
             instances[i] = inst;
@@ -906,6 +924,30 @@ RenderResult OptixRenderer::render_async(
         light_tree_indices_buf.upload(lowered.light_tree_indices, stream);
     }
 
+    std::uint32_t openpbr_feature_mask = 0U;
+    for (const auto& sh : lowered.openpbr_shaders) {
+        const bool sheen_or_coat =
+            sh.coat_weight > 0.0F || sh.fuzz_weight > 0.0F ||
+            sh.coat_weight_tex.texture_index != 0xFFFFFFFFU ||
+            sh.fuzz_weight_tex.texture_index != 0xFFFFFFFFU;
+        const bool dispersion =
+            (sh.transmission_dispersion_scale > 0.0F && sh.transmission_weight > 0.0F) ||
+            sh.thin_film_weight > 0.0F ||
+            sh.thin_film_weight_tex.texture_index != 0xFFFFFFFFU;
+        const bool metallic =
+            sh.base_metalness > 0.0F || sh.base_metalness_tex.texture_index != 0xFFFFFFFFU;
+        // EnableTranslucency also gates the dielectric microfacet multiple-scattering
+        // lobe, so keep it enabled unless the scene truly has no dielectric specular.
+        const bool translucency =
+            sh.subsurface_weight > 0.0F || sh.transmission_weight > 0.0F ||
+            sh.diffuse_transmission_weight > 0.0F ||
+            sh.transmission_weight_tex.texture_index != 0xFFFFFFFFU ||
+            sh.diffuse_transmission_weight_tex.texture_index != 0xFFFFFFFFU;
+        if (sheen_or_coat) openpbr_feature_mask |= 1U;
+        if (dispersion) openpbr_feature_mask |= 2U;
+        if (translucency) openpbr_feature_mask |= 4U;
+        if (metallic) openpbr_feature_mask |= 8U;
+    }
     params.scene = gpu::GpuScene{
         .meshes = impl_->ws_buf_meshes.ptr(),
         .mesh_count = static_cast<std::uint32_t>(gpu_meshes.size()),
@@ -919,6 +961,7 @@ RenderResult OptixRenderer::render_async(
         .shader_header_count = static_cast<std::uint32_t>(lowered.shader_headers.size()),
         .openpbr_shaders = impl_->ws_buf_openpbr.ptr(),
         .openpbr_shader_count = static_cast<std::uint32_t>(lowered.openpbr_shaders.size()),
+        .openpbr_feature_mask = openpbr_feature_mask,
         .anime_shaders = impl_->ws_buf_anime.ptr(),
         .anime_shader_count = static_cast<std::uint32_t>(lowered.anime_shaders.size()),
         .masked_mix_shaders = impl_->ws_buf_mix.ptr(),

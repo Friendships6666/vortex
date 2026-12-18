@@ -1,5 +1,22 @@
 #include <optix.h>
 #include <cuda_runtime.h>
+#include <vortex/gpu_scene.hpp>
+
+extern "C" {
+__constant__ vortex::gpu::LaunchParams params;
+}
+
+// Scene-wide OpenPBR feature specialization. Disabled feature blocks are skipped
+// at runtime only when the host proved that no material in the scene uses them.
+__device__ __forceinline__ bool vortex_openpbr_feature_enabled(const std::uint32_t bit) {
+    return (params.scene.openpbr_feature_mask & bit) != 0U;
+}
+#define VORTEX_OPENPBR_FEATURE_EnableSheenAndCoat 1U
+#define VORTEX_OPENPBR_FEATURE_EnableDispersion 2U
+#define VORTEX_OPENPBR_FEATURE_EnableTranslucency 4U
+#define VORTEX_OPENPBR_FEATURE_EnableMetallic 8U
+#define OPENPBR_GET_SPECIALIZATION_CONSTANT(name) \
+    vortex_openpbr_feature_enabled(VORTEX_OPENPBR_FEATURE_##name)
 
 #ifdef VORTEX_HAS_NANOVDB
 #include <nanovdb/NanoVDB.h>
@@ -8,11 +25,6 @@
 
 #include <openpbr_vec_cuda.hpp>
 #include <openpbr_adapter.hpp>
-#include <vortex/gpu_scene.hpp>
-
-extern "C" {
-__constant__ vortex::gpu::LaunchParams params;
-}
 
 namespace {
 
@@ -21,7 +33,6 @@ namespace {
 #include <shader_eval.cuh>
 #include <surface_closure.cuh>
 #include <light_sampling.cuh>
-#include <volume.cuh>
 
 __device__ __forceinline__ void trace_radiance_ray(
     const vec3 ray_origin,
@@ -44,7 +55,7 @@ __device__ __forceinline__ void trace_radiance_ray(
             tmin,
             tmax,
             0.0f,
-            OptixVisibilityMask(1),
+            OptixVisibilityMask(0xFF),
             OPTIX_RAY_FLAG_NONE,
             0U,
             1U,
@@ -64,7 +75,7 @@ __device__ __forceinline__ void trace_radiance_ray(
             tmin,
             tmax,
             0.0f,
-            OptixVisibilityMask(1),
+            OptixVisibilityMask(0xFF),
             OPTIX_RAY_FLAG_NONE,
             0U,
             1U,
@@ -151,6 +162,58 @@ __device__ __forceinline__ bool trace_shadow_ray(
     }
     return independent && rem_t > 1.0e-4f;
 }
+
+#include <volume.cuh>
+
+// Thin adapter binding Vortex's scene lights and OptiX visibility into the
+// renderer-agnostic volume transport module.
+struct VolumeRenderBridge {
+    __device__ __forceinline__ bool occluded(
+        const vec3& origin,
+        const vec3& dir,
+        const float max_t,
+        const float rand_u) const {
+        return trace_shadow_ray(origin, dir, max_t, rand_u, false, 0U);
+    }
+
+    __device__ __forceinline__ bool sample_volume_light(
+        const vec3& position,
+        const float rand_t,
+        const float u0,
+        const float u1,
+        const float u2,
+        VolumeLightSample& out) const {
+        const auto* lights = reinterpret_cast<const vortex::gpu::GpuLight*>(params.scene.lights);
+        const std::uint32_t count = params.scene.light_count;
+        if (lights == nullptr || count == 0U || params.scene.lights == 0ULL) {
+            return false;
+        }
+        const std::uint32_t li = min(static_cast<std::uint32_t>(u0 * static_cast<float>(count)), count - 1U);
+        const auto& light = lights[li];
+        if (!(light.intensity > 0.0f)) {
+            return false;
+        }
+        const float pdf = 1.0f / static_cast<float>(count);
+        const SampledLightEval ls = sample_scene_light(
+            light, position, rand_t, u1, u2, pdf, params.scene.texture_count);
+        if (!(ls.weight > 0.0f)) {
+            return false;
+        }
+        vec3 color = ls.color * ls.weight;
+        if (ls.use_texture && params.scene.textures != 0ULL && ls.texture_index < params.scene.texture_count) {
+            const auto* textures = reinterpret_cast<const vortex::gpu::GpuTextureHandle*>(params.scene.textures);
+            const float4 texel = tex2D<float4>(
+                static_cast<cudaTextureObject_t>(textures[ls.texture_index].cuda_texture_object),
+                ls.tex_u, ls.tex_v);
+            color = color * vec3(texel.x, texel.y, texel.z);
+        }
+        out.direction = ls.direction;
+        out.radiance = color;
+        out.max_t = ls.shadow_tmax;
+        out.cast_shadow = ls.cast_shadow;
+        return true;
+    }
+};
 
 __device__ __forceinline__ float agx_contrast_approx(const float x) {
     const float x2 = x * x;
@@ -459,6 +522,8 @@ extern "C" __global__ void __raygen__rg() {
         bool prev_allow_backface = false;
         bool guide_written = false;
         unsigned int env_rng = pcg_hash(pixel_seed ^ (s * 0x9E3779B9U) ^ 0x6af3773dU);
+        unsigned int volume_rng = pcg_hash(pixel_seed ^ (s * 0x85EBCA6BU) ^ 0x27D4EB2FU);
+        std::uint32_t volume_depth = 0U;
         float cone_width = 0.0f;
         float cone_spread = (cam.projection == vortex::gpu::GpuCameraProjection::Perspective)
             ? ((2.0f * cam.tan_half_fov_y / static_cast<float>(dim.y)) /
@@ -492,32 +557,79 @@ extern "C" __global__ void __raygen__rg() {
             ++rays_traced;
             trace_radiance_ray(
                 ray_origin, ray_dir, use_ser,
-                (bounce == 0U) ? cam.near_clip : 1.0e-6f,
-                (bounce == 0U) ? cam.far_clip : 1.0e16f,
+                (bounce == 0U && null_hits == 0U) ? cam.near_clip : 1.0e-6f,
+                (bounce == 0U && null_hits == 0U) ? cam.far_clip : 1.0e16f,
                 hit, px, py, pz, nx, ny, nz, inst_idx, prim_idx, uvx, uvy);
 
             if (hit == 0U) {
                 const vec3 bg = eval_environment(ray_dir, bounce == 0U, last_lobe_kind);
-                if (!guide_written) {
-                    accum_albedo += bg;
-                    accum_normal += (bounce == 0U) ? vec3(0.0f, 0.0f, 1.0f) : (-ray_dir);
-                    guide_written = true;
-                }
-                if (bounce == 0U) {
-                    accum_diffuse_albedo += bg;
-                    accum_roughness += 1.0f;
-                    accum_hit_dist += (dlss.depth_inverted != 0U) ? 0.0f : 1000.0f;
-                    const float2 mv = compute_motion_vector(vec3(0.0f), ray_dir, false, cur_u_mv, cur_v_mv, dim);
-                    mv_accum_x += mv.x;
-                    mv_accum_y += mv.y;
-                }
                 if (integ.kind == vortex::gpu::GpuIntegratorKind::DebugAlbedo) {
                     radiance = bg;
                 } else if (integ.kind == vortex::gpu::GpuIntegratorKind::DebugNormal) {
                     radiance = vec3(0.5f, 0.5f, 1.0f);
                 } else {
-                    apply_atmosphere(ray_origin, ray_dir, 25.0f, throughput, radiance);
-                    integrate_volumes(ray_origin, ray_dir, 50.0f, rand_t, throughput, radiance);
+                    const float segment_max_t = (bounce == 0U && null_hits == 0U)
+                        ? fmaxf(cam.far_clip, 1.0f)
+                        : 1.0e16f;
+                    apply_atmosphere(ray_origin, ray_dir, segment_max_t, throughput, radiance);
+                    VolumeEvent volume_event{};
+                    if (params.scene.volume_instance_count > 0U) {
+                        volume_event = volume_integrate_world(
+                            VolumeRenderBridge{}, ray_origin, ray_dir, segment_max_t, rand_t,
+                            throughput, radiance, volume_rng,
+                            static_cast<int>(integ.volume_max_steps),
+                            integ.volume_homogeneous_shortcut != 0U);
+                    }
+                    if (volume_event.kind == VolumeEventKind::Scatter) {
+                        const float scatter_dist = length(volume_event.position - ray_origin);
+                        if (!guide_written) {
+                            accum_albedo += vec3(1.0f);
+                            accum_normal += -ray_dir;
+                            guide_written = true;
+                        }
+                        if (bounce == 0U) {
+                            accum_diffuse_albedo += vec3(1.0f);
+                            accum_roughness += 1.0f;
+                            accum_hit_dist += (dlss.depth_inverted != 0U)
+                                ? (1.0f / (1.0f + scatter_dist))
+                                : scatter_dist;
+                            const float2 mv = compute_motion_vector(vec3(0.0f), ray_dir, false, cur_u_mv, cur_v_mv, dim);
+                            mv_accum_x += mv.x;
+                            mv_accum_y += mv.y;
+                        }
+                        ray_origin = volume_event.position;
+                        ray_dir = volume_event.direction;
+                        last_lobe_kind = 0U;
+                        env_miss_weight = 1.0f;
+                        prev_was_delta = false;
+                        prev_mesh_nee = false;
+                        ++volume_depth;
+                        ++bounce;
+                        if (integ.kind == vortex::gpu::GpuIntegratorKind::DirectLighting ||
+                            bounce >= max_bounces ||
+                            volume_depth >= max(integ.volume_bounces, 1U)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if (volume_event.kind == VolumeEventKind::Absorbed) {
+                        break;
+                    }
+                    // Only record distant-background denoiser guides when the ray
+                    // actually reaches the environment without a volume vertex.
+                    if (!guide_written) {
+                        accum_albedo += bg;
+                        accum_normal += (bounce == 0U) ? vec3(0.0f, 0.0f, 1.0f) : (-ray_dir);
+                        guide_written = true;
+                    }
+                    if (bounce == 0U) {
+                        accum_diffuse_albedo += bg;
+                        accum_roughness += 1.0f;
+                        accum_hit_dist += (dlss.depth_inverted != 0U) ? 0.0f : 1000.0f;
+                        const float2 mv = compute_motion_vector(vec3(0.0f), ray_dir, false, cur_u_mv, cur_v_mv, dim);
+                        mv_accum_x += mv.x;
+                        mv_accum_y += mv.y;
+                    }
                     if (bounce == 0U) {
                         radiance += throughput * bg;
                     } else {
@@ -529,12 +641,52 @@ extern "C" __global__ void __raygen__rg() {
 
             const vec3 hit_pos(__uint_as_float(px), __uint_as_float(py), __uint_as_float(pz));
             const float hit_dist = length(hit_pos - ray_origin);
-            if (medium_absorption.x > 0.0f || medium_absorption.y > 0.0f || medium_absorption.z > 0.0f) {
-                throughput *= exp(-medium_absorption * hit_dist);
-            }
             if (!is_debug_mode && integ.kind != vortex::gpu::GpuIntegratorKind::DebugHeatmap) {
                 apply_atmosphere(ray_origin, ray_dir, hit_dist, throughput, radiance);
-                integrate_volumes(ray_origin, ray_dir, hit_dist, rand_t, throughput, radiance);
+                VolumeEvent volume_event{};
+                if (params.scene.volume_instance_count > 0U) {
+                    volume_event = volume_integrate_world(
+                        VolumeRenderBridge{}, ray_origin, ray_dir, hit_dist, rand_t,
+                        throughput, radiance, volume_rng,
+                        static_cast<int>(integ.volume_max_steps),
+                        integ.volume_homogeneous_shortcut != 0U);
+                }
+                if (volume_event.kind == VolumeEventKind::Scatter) {
+                    if (!guide_written) {
+                        accum_albedo += vec3(1.0f);
+                        accum_normal += -ray_dir;
+                        guide_written = true;
+                    }
+                    if (bounce == 0U) {
+                        accum_diffuse_albedo += vec3(1.0f);
+                        accum_roughness += 1.0f;
+                        accum_hit_dist += (dlss.depth_inverted != 0U)
+                            ? (1.0f / (1.0f + length(volume_event.position - ray_origin)))
+                            : length(volume_event.position - ray_origin);
+                    }
+                    ray_origin = volume_event.position;
+                    ray_dir = volume_event.direction;
+                    last_lobe_kind = 0U;
+                    env_miss_weight = 1.0f;
+                    prev_was_delta = false;
+                    prev_mesh_nee = false;
+                    ++volume_depth;
+                    ++bounce;
+                    if (integ.kind == vortex::gpu::GpuIntegratorKind::DirectLighting ||
+                        bounce >= max_bounces ||
+                        volume_depth >= max(integ.volume_bounces, 1U)) {
+                        break;
+                    }
+                    continue;
+                }
+                if (volume_event.kind == VolumeEventKind::Absorbed) {
+                    break;
+                }
+            }
+            // Surface-medium absorption only applies after the ray actually reaches
+            // the surface, not to volume scattering events that occur before it.
+            if (medium_absorption.x > 0.0f || medium_absorption.y > 0.0f || medium_absorption.z > 0.0f) {
+                throughput *= exp(-medium_absorption * hit_dist);
             }
             const vec3 outward_normal = normalize(vec3(__uint_as_float(nx), __uint_as_float(ny), __uint_as_float(nz)));
             const vec3 view_dir = -ray_dir;
@@ -841,11 +993,20 @@ extern "C" __global__ void __raygen__rg() {
                     }
                     if (ls.cast_shadow) ++rays_traced;
                     const bool backface_hit = (sc.supports_backface_nee && ndl_geom < 0.0f);
-                    const vec3 shd_origin = backface_hit ? (hit_pos - geom_normal * 5.0e-4f) : (hit_pos + geom_normal * 5.0e-4f);
+                    const bool smooth_lit = (dot(hit_normal, ls.direction) > 0.0f);
+                    const vec3 shd_n = (smooth_lit && ndl_geom <= 0.0f) ? hit_normal : geom_normal;
+                    const vec3 shd_origin = backface_hit ? (hit_pos - geom_normal * 5.0e-4f) : (hit_pos + shd_n * 1.2e-3f);
                     const float shd_u = backface_hit ? lu1 : lu2;
                     const bool occluded = ls.cast_shadow &&
-                        ((!backface_hit && ndl_geom <= 0.0f) || trace_shadow_ray(shd_origin, ls.direction, ls.shadow_tmax, shd_u));
-                    direct_radiance += surface_eval_direct(sc, uv_ctx, ls.direction, light_color * ls.weight, occluded, false);
+                        ((!backface_hit && !smooth_lit && ndl_geom <= 0.0f) || trace_shadow_ray(shd_origin, ls.direction, ls.shadow_tmax, shd_u));
+                    vec3 vol_vis = vec3(1.0f);
+                    if (!occluded && params.scene.volume_instance_count > 0U) {
+                        vol_vis = volume_transmittance_world(
+                            VolumeRenderBridge{}, shd_origin, ls.direction, ls.shadow_tmax,
+                            env_rng, static_cast<int>(integ.volume_max_steps),
+                            integ.volume_homogeneous_shortcut != 0U);
+                    }
+                    direct_radiance += surface_eval_direct(sc, uv_ctx, ls.direction, light_color * ls.weight * vol_vis, occluded, false);
                 }
             }
 
@@ -859,7 +1020,10 @@ extern "C" __global__ void __raygen__rg() {
                 const bool sun_occluded = (ndl_sun_geom <= 0.0f) ||
                     trace_shadow_ray(hit_pos + geom_normal * 5.0e-4f, sun_L, 1.0e16f, u_sun_shd);
                 const vec3 vol_sun_tr = (!sun_occluded && params.scene.volume_instance_count > 0U)
-                    ? volume_shadow_transmittance(hit_pos + geom_normal * 5.0e-4f, sun_L, 1.0e16f)
+                    ? volume_transmittance_world(
+                          VolumeRenderBridge{}, hit_pos + geom_normal * 5.0e-4f, sun_L, 1.0e16f,
+                          env_rng, static_cast<int>(integ.volume_max_steps),
+                          integ.volume_homogeneous_shortcut != 0U)
                     : vec3(1.0f);
                 direct_radiance += surface_eval_direct(sc, uv_ctx, sun_L, sun_radiance * vol_sun_tr, sun_occluded, true);
             }

@@ -46,14 +46,29 @@ add_custom_command(
         ${CMAKE_CURRENT_SOURCE_DIR}/device/samplers.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/device/path_guiding.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/device/shader_eval.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/device/surface_closure.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/device/light_sampling.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/device/volume.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/device/volume_field.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/device/volume_transport.cuh
         ${CMAKE_CURRENT_SOURCE_DIR}/device/openpbr_adapter.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/device/openpbr_vec_cuda.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/include/vortex/gpu_scene.hpp
     VERBATIM
 )
 add_custom_target(vortex_render_ir DEPENDS ${VORTEX_RENDER_IR})
+
+# GPU-only analytic regression test for the device volume transport math.
+add_executable(vortex_volume_transport_gpu_test tests/volume_transport_gpu_test.cu)
+target_include_directories(vortex_volume_transport_gpu_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/device
+)
+target_compile_options(vortex_volume_transport_gpu_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O2>
+)
+add_test(NAME vortex_volume_transport_gpu COMMAND vortex_volume_transport_gpu_test)
 
 option(VORTEX_BUILD_TESTS "Build smoke tests" ON)
 
@@ -93,6 +108,7 @@ add_library(vortex_optix STATIC
     src/optix_renderer.cpp
     src/gpu_resource_pool.cpp
     device/postprocess.cu
+    device/volume_preprocess.cu
 )
 add_dependencies(vortex_optix vortex_render_ir)
 target_include_directories(vortex_optix PRIVATE
@@ -215,4 +231,11 @@ if(VORTEX_BUILD_TESTS)
     )
     target_link_libraries(vortex_bench PRIVATE vortex::vortex)
     target_compile_options(vortex_bench PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -O3)
+
+    add_executable(vortex_gltf_render tests/gltf_render_cli.cpp)
+    target_include_directories(vortex_gltf_render PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+    )
+    target_link_libraries(vortex_gltf_render PRIVATE vortex::vortex)
+    target_compile_options(vortex_gltf_render PRIVATE -Wall -Wextra -Wpedantic -Wno-missing-field-initializers -O3)
 endif()

@@ -90,11 +90,25 @@ struct MeshEntry {
     std::uint64_t last_used_epoch{};
 };
 
+struct VolumeGpuView {
+    CUdeviceptr data_ptr{0};
+    CUdeviceptr majorant_ptr{0};
+    std::uint32_t majorant_dim_x{0};
+    std::uint32_t majorant_dim_y{0};
+    std::uint32_t majorant_dim_z{0};
+    float max_value{0.0F};
+};
+
 struct TextureEntry {
     cudaArray_t array{nullptr};
     cudaMipmappedArray_t mip_array{nullptr};
     cudaTextureObject_t tex_obj{0};
     gpu::GpuTextureHandle gpu_handle{};
+    AsyncDeviceBuffer volume_majorants;
+    std::uint32_t volume_majorant_dim_x{0};
+    std::uint32_t volume_majorant_dim_y{0};
+    std::uint32_t volume_majorant_dim_z{0};
+    float volume_max_value{0.0F};
     std::uint64_t bytes{};
     std::uint64_t last_used_epoch{};
 
@@ -142,7 +156,7 @@ public:
 
     [[nodiscard]] const MeshEntry& acquire_mesh(const LoweredMesh& mesh, cudaStream_t stream = nullptr);
     [[nodiscard]] const TextureEntry& acquire_texture(const LoweredTexture& tex, cudaStream_t stream = nullptr);
-    [[nodiscard]] CUdeviceptr acquire_volume(const VolumeAsset& vol, cudaStream_t stream = nullptr);
+    [[nodiscard]] VolumeGpuView acquire_volume(const VolumeAsset& vol, cudaStream_t stream = nullptr);
     [[nodiscard]] CUdeviceptr acquire_curve(const CurveAsset& curve, cudaStream_t stream = nullptr);
     [[nodiscard]] CUdeviceptr acquire_program(const ProgramAsset& prog, cudaStream_t stream = nullptr);
 
@@ -160,6 +174,7 @@ private:
     std::unordered_map<ContentKey, MeshEntry, ContentKeyHash> meshes_;
     std::unordered_map<ContentKey, TextureEntry, ContentKeyHash> textures_;
     std::unordered_map<ContentKey, BlobEntry, ContentKeyHash> volumes_;
+    std::unordered_map<ContentKey, TextureEntry, ContentKeyHash> dense_volumes_;
     std::unordered_map<ContentKey, BlobEntry, ContentKeyHash> curves_;
     std::unordered_map<ContentKey, BlobEntry, ContentKeyHash> programs_;
 

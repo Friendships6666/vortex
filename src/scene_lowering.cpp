@@ -216,7 +216,8 @@ gpu::GpuIntegrator lower_integrator(const SceneIntegrator& integ) {
     out.enable_path_guiding = integ.acceleration.enable_path_guiding ? 1U : 0U;
     out.enable_mega_geometry = integ.acceleration.enable_mega_geometry ? 1U : 0U;
     out.volume_step_rate = std::max(integ.volume.step_rate, 0.1F);
-    out.volume_max_steps = std::max(integ.volume.max_steps, 1U);
+    out.volume_max_steps = std::max(integ.volume.max_steps, 8U);
+    out.volume_bounces = std::min(integ.bounces.volume_bounces, out.max_bounces);
     out.volume_homogeneous_shortcut = integ.volume.homogeneous_shortcut ? 1U : 0U;
     out.volume_null_scattering_bias = integ.volume.null_scattering_bias;
     out.random_seed = integ.random_seed;
@@ -793,6 +794,7 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
         gva.height_falloff = std::max(va.height_falloff, 0.0F);
         gva.base_height = va.base_height;
         gva.multi_scatter_boost = std::clamp(va.multi_scatter_boost, 0.0F, 1.0F);
+        gva.phase_rayleigh_weight = std::clamp(va.phase_rayleigh_weight, 0.0F, 1.0F);
 
         std::uint32_t res_idx = 0xFFFFFFFFU;
         if (va.volume_resource_id != 0ULL) {
@@ -816,7 +818,21 @@ std::expected<LoweredScene, Error> lower_scene(const SceneData& scene, std::uint
         if (va.temperature_resource_id != 0ULL) {
             if (const auto it = vol_res_index_by_id.find(va.temperature_resource_id); it != vol_res_index_by_id.end()) {
                 temp_res_idx = it->second;
+                const auto& tres = scene.resource_pool.volumes[temp_res_idx];
+                gva.temperature_bounds_min[0] = tres.bounds_min.x;
+                gva.temperature_bounds_min[1] = tres.bounds_min.y;
+                gva.temperature_bounds_min[2] = tres.bounds_min.z;
+                gva.temperature_bounds_max[0] = tres.bounds_max.x;
+                gva.temperature_bounds_max[1] = tres.bounds_max.y;
+                gva.temperature_bounds_max[2] = tres.bounds_max.z;
             }
+        } else {
+            gva.temperature_bounds_min[0] = gva.bounds_min[0];
+            gva.temperature_bounds_min[1] = gva.bounds_min[1];
+            gva.temperature_bounds_min[2] = gva.bounds_min[2];
+            gva.temperature_bounds_max[0] = gva.bounds_max[0];
+            gva.temperature_bounds_max[1] = gva.bounds_max[1];
+            gva.temperature_bounds_max[2] = gva.bounds_max[2];
         }
         vol_art_index_by_id[va.id] = static_cast<std::uint32_t>(out.volume_arts.size());
         out.volume_arts.push_back(gva);

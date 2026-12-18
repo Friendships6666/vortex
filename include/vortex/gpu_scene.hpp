@@ -201,7 +201,7 @@ enum class GpuVolumeKind : std::uint32_t {
 
 struct GpuVolumeArt {
     GpuVolumeKind kind{GpuVolumeKind::Homogeneous};
-    std::uint32_t format{0U}; // 0=NanoVDB, 1=OpenVDB, 2=RawDense
+    std::uint32_t format{0U}; // 0=NanoVDB, 1=DenseGrid, 2=OpenVDB
     float scatter_color[3]{1.0F, 1.0F, 1.0F};
     float absorption_color[3]{0.0F, 0.0F, 0.0F};
     float density{1.0F};
@@ -212,6 +212,17 @@ struct GpuVolumeArt {
     std::uint64_t device_ptr{0ULL};
     std::uint64_t data_bytes{0ULL};
 
+    // Prepared conservative acceleration data (populated by the GPU resource pool).
+    // max_density is the validated maximum of the normalized grid field before
+    // material density and procedural modulation. majorant_ptr stores per-brick
+    // upper bounds (already padded) in row-major (z,y,x) order.
+    float max_density{1.0F};
+    std::uint64_t majorant_ptr{0ULL};
+    std::uint32_t majorant_dim_x{0U};
+    std::uint32_t majorant_dim_y{0U};
+    std::uint32_t majorant_dim_z{0U};
+    float majorant_padding{1.05F};
+
     // Fire / Blackbody Emission
     float emission_intensity{0.0F};
     float emission_color[3]{1.0F, 0.45F, 0.10F};
@@ -219,6 +230,9 @@ struct GpuVolumeArt {
     float temperature_scale{2800.0F};
     float temperature_offset{800.0F};
     std::uint64_t temperature_device_ptr{0ULL};
+    std::uint32_t temperature_format{0U};
+    float temperature_bounds_min[3]{-1.0F, -1.0F, -1.0F};
+    float temperature_bounds_max[3]{1.0F, 1.0F, 1.0F};
 
     // Procedural Mist / Smoke / Cloud Detail & Multi-Scatter
     float noise_strength{0.0F};
@@ -227,6 +241,7 @@ struct GpuVolumeArt {
     float height_falloff{0.0F};
     float base_height{0.0F};
     float multi_scatter_boost{0.25F};
+    float phase_rayleigh_weight{0.0F};
 };
 
 struct GpuVolumeInstance {
@@ -462,6 +477,7 @@ struct GpuIntegrator {
     std::uint32_t enable_mega_geometry{0U};
     float volume_step_rate{1.0F};
     std::uint32_t volume_max_steps{256U};
+    std::uint32_t volume_bounces{2U};
     std::uint32_t volume_homogeneous_shortcut{1U};
     float volume_null_scattering_bias{0.0F};
     std::uint32_t random_seed{1337U};
@@ -599,6 +615,7 @@ struct GpuScene {
     std::uint32_t shader_header_count{};
     std::uint64_t openpbr_shaders{};
     std::uint32_t openpbr_shader_count{};
+    std::uint32_t openpbr_feature_mask{0x0FU};
     std::uint64_t anime_shaders{};
     std::uint32_t anime_shader_count{};
     std::uint64_t masked_mix_shaders{};

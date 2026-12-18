@@ -5,9 +5,14 @@
 #include <optix.h>
 #include <optix_stubs.h>
 
+#if __has_include(<nanovdb/NanoVDB.h>)
+#include <nanovdb/NanoVDB.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <expected>
@@ -18,6 +23,7 @@
 
 import vortex;
 #include "gpu_resource_pool.hpp"
+#include "../device/volume_preprocess.hpp"
 
 namespace vortex::internal {
 namespace {
@@ -222,11 +228,20 @@ void AsyncDeviceBuffer::free() {
 
 TextureEntry::TextureEntry(TextureEntry&& other) noexcept
     : array(other.array), mip_array(other.mip_array), tex_obj(other.tex_obj), gpu_handle(other.gpu_handle),
+      volume_majorants(std::move(other.volume_majorants)),
+      volume_majorant_dim_x(other.volume_majorant_dim_x),
+      volume_majorant_dim_y(other.volume_majorant_dim_y),
+      volume_majorant_dim_z(other.volume_majorant_dim_z),
+      volume_max_value(other.volume_max_value),
       bytes(other.bytes), last_used_epoch(other.last_used_epoch) {
     other.array = nullptr;
     other.mip_array = nullptr;
     other.tex_obj = 0;
     other.gpu_handle = {};
+    other.volume_majorant_dim_x = 0;
+    other.volume_majorant_dim_y = 0;
+    other.volume_majorant_dim_z = 0;
+    other.volume_max_value = 0.0F;
     other.bytes = 0;
     other.last_used_epoch = 0;
 }
@@ -238,12 +253,21 @@ TextureEntry& TextureEntry::operator=(TextureEntry&& other) noexcept {
         mip_array = other.mip_array;
         tex_obj = other.tex_obj;
         gpu_handle = other.gpu_handle;
+        volume_majorants = std::move(other.volume_majorants);
+        volume_majorant_dim_x = other.volume_majorant_dim_x;
+        volume_majorant_dim_y = other.volume_majorant_dim_y;
+        volume_majorant_dim_z = other.volume_majorant_dim_z;
+        volume_max_value = other.volume_max_value;
         bytes = other.bytes;
         last_used_epoch = other.last_used_epoch;
         other.array = nullptr;
         other.mip_array = nullptr;
         other.tex_obj = 0;
         other.gpu_handle = {};
+        other.volume_majorant_dim_x = 0;
+        other.volume_majorant_dim_y = 0;
+        other.volume_majorant_dim_z = 0;
+        other.volume_max_value = 0.0F;
         other.bytes = 0;
         other.last_used_epoch = 0;
     }
@@ -255,6 +279,11 @@ TextureEntry::~TextureEntry() {
 }
 
 void TextureEntry::destroy() {
+    volume_majorants.free();
+    volume_majorant_dim_x = 0;
+    volume_majorant_dim_y = 0;
+    volume_majorant_dim_z = 0;
+    volume_max_value = 0.0F;
     if (tex_obj != 0) {
         cudaDestroyTextureObject(tex_obj);
         tex_obj = 0;
@@ -568,23 +597,138 @@ const TextureEntry& GpuResourcePool::acquire_texture(const LoweredTexture& tex, 
     return inserted->second;
 }
 
-CUdeviceptr GpuResourcePool::acquire_volume(const VolumeAsset& vol, cudaStream_t stream) {
+VolumeGpuView GpuResourcePool::acquire_volume(const VolumeAsset& vol, cudaStream_t stream) {
     std::uint64_t h1 = 0x517CC1B727220A95ULL;
     std::uint64_t h2 = 0x9E3779B97F4A7C15ULL;
     hash_vec(vol.data, h1, h2);
-    const ContentKey key{h1, h2, vol.data.size(), static_cast<std::uint32_t>(vol.format), 0U};
+    const ContentKey key{h1, h2, vol.data.size(), static_cast<std::uint32_t>(vol.format),
+                         vol.dim_x ^ (vol.dim_y << 10U) ^ (vol.dim_z << 20U)};
+
+    if (vol.format == VolumeFormat::OpenVDB) {
+        throw std::invalid_argument(
+            "OpenVDB volume resources are not supported; convert the volume to NanoVDB or DenseGrid before rendering");
+    }
+
+    if (vol.format == VolumeFormat::DenseGrid) {
+        if (vol.dim_x == 0U || vol.dim_y == 0U || vol.dim_z == 0U) {
+            throw std::invalid_argument("DenseGrid volume has zero dimension");
+        }
+        const std::size_t voxel_count =
+            static_cast<std::size_t>(vol.dim_x) * static_cast<std::size_t>(vol.dim_y) *
+            static_cast<std::size_t>(vol.dim_z);
+        if (voxel_count > std::numeric_limits<std::size_t>::max() / sizeof(float) ||
+            vol.data.size() < voxel_count * sizeof(float)) {
+            throw std::invalid_argument("DenseGrid volume payload is smaller than dim_x * dim_y * dim_z floats");
+        }
+        if (auto it = dense_volumes_.find(key); it != dense_volumes_.end()) {
+            it->second.last_used_epoch = current_epoch_;
+            return VolumeGpuView{
+                .data_ptr = static_cast<CUdeviceptr>(it->second.tex_obj),
+                .majorant_ptr = it->second.volume_majorants.ptr(),
+                .majorant_dim_x = it->second.volume_majorant_dim_x,
+                .majorant_dim_y = it->second.volume_majorant_dim_y,
+                .majorant_dim_z = it->second.volume_majorant_dim_z,
+                .max_value = it->second.volume_max_value,
+            };
+        }
+
+        TextureEntry entry{};
+        const cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
+        const cudaExtent extent = make_cudaExtent(vol.dim_x, vol.dim_y, vol.dim_z);
+        check_cuda(cudaMalloc3DArray(&entry.array, &desc, extent), "cudaMalloc3DArray(dense_volume)");
+
+        cudaMemcpy3DParms copy_params{};
+        copy_params.srcPtr = make_cudaPitchedPtr(
+            const_cast<std::byte*>(vol.data.data()),
+            static_cast<std::size_t>(vol.dim_x) * sizeof(float),
+            vol.dim_x,
+            vol.dim_y);
+        copy_params.dstArray = entry.array;
+        copy_params.extent = extent;
+        copy_params.kind = cudaMemcpyHostToDevice;
+        check_cuda(cudaMemcpy3DAsync(&copy_params, stream), "cudaMemcpy3DAsync(dense_volume)");
+
+        cudaResourceDesc res_desc{};
+        res_desc.resType = cudaResourceTypeArray;
+        res_desc.res.array.array = entry.array;
+
+        cudaTextureDesc tex_desc{};
+        tex_desc.addressMode[0] = cudaAddressModeBorder;
+        tex_desc.addressMode[1] = cudaAddressModeBorder;
+        tex_desc.addressMode[2] = cudaAddressModeBorder;
+        tex_desc.filterMode = cudaFilterModeLinear;
+        tex_desc.readMode = cudaReadModeElementType;
+        tex_desc.normalizedCoords = 1;
+        check_cuda(cudaCreateTextureObject(&entry.tex_obj, &res_desc, &tex_desc, nullptr), "cudaCreateTextureObject(dense_volume)");
+
+        // Build a conservative brick majorant grid on the GPU, dilating by one
+        // neighbouring brick so trilinear reconstruction can never exceed a bound.
+        constexpr std::uint32_t kBrickVoxels = 4U;
+        const std::uint32_t bx = (vol.dim_x + kBrickVoxels - 1U) / kBrickVoxels;
+        const std::uint32_t by = (vol.dim_y + kBrickVoxels - 1U) / kBrickVoxels;
+        const std::uint32_t bz = (vol.dim_z + kBrickVoxels - 1U) / kBrickVoxels;
+        const std::size_t brick_count = static_cast<std::size_t>(bx) * by * bz;
+        entry.volume_majorants.allocate(brick_count * sizeof(float), stream);
+        const float max_value = build_dense_volume_majorants_gpu(
+            reinterpret_cast<const float*>(vol.data.data()),
+            vol.dim_x, vol.dim_y, vol.dim_z,
+            reinterpret_cast<float*>(entry.volume_majorants.ptr()),
+            bx, by, bz, stream);
+        entry.volume_majorant_dim_x = bx;
+        entry.volume_majorant_dim_y = by;
+        entry.volume_majorant_dim_z = bz;
+        entry.volume_max_value = max_value;
+        entry.bytes = vol.data.size() + brick_count * sizeof(float);
+        entry.last_used_epoch = current_epoch_;
+        total_cached_bytes_ += entry.bytes;
+        auto [inserted, _] = dense_volumes_.emplace(key, std::move(entry));
+        return VolumeGpuView{
+            .data_ptr = static_cast<CUdeviceptr>(inserted->second.tex_obj),
+            .majorant_ptr = inserted->second.volume_majorants.ptr(),
+            .majorant_dim_x = inserted->second.volume_majorant_dim_x,
+            .majorant_dim_y = inserted->second.volume_majorant_dim_y,
+            .majorant_dim_z = inserted->second.volume_majorant_dim_z,
+            .max_value = inserted->second.volume_max_value,
+        };
+    }
 
     if (auto it = volumes_.find(key); it != volumes_.end()) {
         it->second.last_used_epoch = current_epoch_;
-        return it->second.buffer.ptr();
+        // Blob-backed NanoVDB volumes use the tree's global maximum as their
+        // conservative majorant and are refined on device when possible.
+        float max_value = 1.0F;
+#if __has_include(<nanovdb/NanoVDB.h>)
+        if (vol.format == VolumeFormat::NanoVDB && vol.data.size() >= sizeof(nanovdb::GridData)) {
+            const auto* grid = reinterpret_cast<const nanovdb::FloatGrid*>(vol.data.data());
+            if (grid->gridType() == nanovdb::GridType::Float) {
+                const float m = std::max(grid->tree().root().maximum(), grid->tree().root().background());
+                if (std::isfinite(m) && m > 0.0F) {
+                    max_value = m;
+                }
+            }
+        }
+#endif
+        return VolumeGpuView{.data_ptr = it->second.buffer.ptr(), .max_value = max_value};
     }
     BlobEntry entry{};
     entry.buffer.upload(vol.data, stream);
     entry.bytes = entry.buffer.size();
     entry.last_used_epoch = current_epoch_;
     total_cached_bytes_ += entry.bytes;
+    float max_value = 1.0F;
+#if __has_include(<nanovdb/NanoVDB.h>)
+    if (vol.format == VolumeFormat::NanoVDB && vol.data.size() >= sizeof(nanovdb::GridData)) {
+        const auto* grid = reinterpret_cast<const nanovdb::FloatGrid*>(vol.data.data());
+        if (grid->gridType() == nanovdb::GridType::Float) {
+            const float m = std::max(grid->tree().root().maximum(), grid->tree().root().background());
+            if (std::isfinite(m) && m > 0.0F) {
+                max_value = m;
+            }
+        }
+    }
+#endif
     auto [inserted, _] = volumes_.emplace(key, std::move(entry));
-    return inserted->second.buffer.ptr();
+    return VolumeGpuView{.data_ptr = inserted->second.buffer.ptr(), .max_value = max_value};
 }
 
 CUdeviceptr GpuResourcePool::acquire_curve(const CurveAsset& curve, cudaStream_t stream) {
@@ -630,6 +774,7 @@ CUdeviceptr GpuResourcePool::acquire_program(const ProgramAsset& prog, cudaStrea
 void GpuResourcePool::collect_garbage() {
     evicted_count_ += evict_expired(meshes_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
     evicted_count_ += evict_expired(textures_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
+    evicted_count_ += evict_expired(dense_volumes_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
     evicted_count_ += evict_expired(volumes_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
     evicted_count_ += evict_expired(curves_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
     evicted_count_ += evict_expired(programs_, current_epoch_, max_idle_epochs_, total_cached_bytes_);
@@ -640,7 +785,7 @@ void GpuResourcePool::collect_garbage() {
 
     // Memory-budget LRU pass for entries not used in the current epoch.
     struct Candidate {
-        enum class Kind : std::uint8_t { Mesh, Texture, Volume, Curve, Program };
+        enum class Kind : std::uint8_t { Mesh, Texture, Volume, DenseVolume, Curve, Program };
         Kind kind;
         ContentKey key;
         std::uint64_t epoch;
@@ -654,6 +799,9 @@ void GpuResourcePool::collect_garbage() {
     }
     for (const auto& [k, v] : volumes_) {
         if (v.last_used_epoch < current_epoch_) candidates.push_back({Candidate::Kind::Volume, k, v.last_used_epoch});
+    }
+    for (const auto& [k, v] : dense_volumes_) {
+        if (v.last_used_epoch < current_epoch_) candidates.push_back({Candidate::Kind::DenseVolume, k, v.last_used_epoch});
     }
     for (const auto& [k, v] : curves_) {
         if (v.last_used_epoch < current_epoch_) candidates.push_back({Candidate::Kind::Curve, k, v.last_used_epoch});
@@ -690,6 +838,13 @@ void GpuResourcePool::collect_garbage() {
                     ++evicted_count_;
                 }
                 break;
+            case Candidate::Kind::DenseVolume:
+                if (auto it = dense_volumes_.find(c.key); it != dense_volumes_.end()) {
+                    total_cached_bytes_ -= it->second.bytes;
+                    dense_volumes_.erase(it);
+                    ++evicted_count_;
+                }
+                break;
             case Candidate::Kind::Curve:
                 if (auto it = curves_.find(c.key); it != curves_.end()) {
                     total_cached_bytes_ -= it->second.bytes;
@@ -712,6 +867,7 @@ void GpuResourcePool::clear() {
     meshes_.clear();
     textures_.clear();
     volumes_.clear();
+    dense_volumes_.clear();
     curves_.clear();
     programs_.clear();
     total_cached_bytes_ = 0;
